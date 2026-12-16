@@ -694,6 +694,135 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Reporter'
+  /v1/reporters/banned:
+    get:
+      summary: List permanently banned reporter addresses
+      description: Newest ban first. X-Total-Count is the number of banned addresses.
+      operationId: listBannedReporters
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: One page of banned reporters
+          headers:
+            X-Total-Count:
+              description: Number of banned addresses
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  banned_reporters:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/BannedReporter'
+                  next_offset:
+                    type: integer
+                    description: Offset of the next page; absent on the last page
+                required:
+                  - banned_reporters
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+  /v1/reporters/{address}/delegation:
+    get:
+      summary: Delegation relationships of a reporter address
+      description: >-
+        The delegate the address appointed to post on its behalf, the reporters that
+        currently delegate to it, and its appointment history newest first.
+      operationId: getReporterDelegation
+      parameters:
+        - name: address
+          in: path
+          required: true
+          description: Stellar account (G...) or contract (C...) address
+          schema:
+            type: string
+            pattern: '^[GC][A-Z2-7]{55}$'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Delegation relationships; empty for an address with none
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReporterDelegation'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+  /v1/admin/materialized-views:
+    get:
+      summary: List materialized views and their last manual rebuild
+      operationId: listMaterializedViews
+      security:
+        - WebhookAdminAuth: []
+      responses:
+        '200':
+          description: Materialized views in the indexer schema
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  materialized_views:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MaterializedView'
+                required:
+                  - materialized_views
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/OpsNotConfigured'
+  /v1/admin/materialized-views/{name}/refresh:
+    post:
+      summary: Rebuild a materialized view now
+      description: >-
+        For operators who changed the rows a view summarises outside ingestion.
+        With concurrently=true the view stays readable during the rebuild; this
+        needs a unique index on the view.
+      operationId: refreshMaterializedView
+      security:
+        - WebhookAdminAuth: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            example: latest_coverage
+        - name: concurrently
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: The view was rebuilt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ViewRefresh'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No materialized view with that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: A rebuild of this view is already running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/OpsNotConfigured'
   /v1/webhooks/test:
                 type: object
                 properties:
@@ -1114,6 +1243,15 @@ components:
       schema:
         type: integer
         minimum: 1
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Number of rows to skip
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
   responses:
     InvalidRequest:
       description: Invalid request parameter
@@ -1131,6 +1269,8 @@ components:
       description: Missing or invalid administrator token
     WebhooksNotConfigured:
       description: Webhook management is not configured
+    OpsNotConfigured:
+      description: Operations endpoints are disabled because WEBHOOK_ADMIN_TOKEN is not set
   schemas:
     BuildInfo:
       type: object
@@ -1859,3 +1999,101 @@ components:
         - sha256_hash
         - content
         - fetched_at
+    BannedReporter:
+      type: object
+      properties:
+        address:
+          type: string
+          example: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4"
+        reason:
+          type: string
+        banned_ledger:
+          type: integer
+        banned_at:
+          type: string
+          format: date-time
+        tx_hash:
+          type: string
+      required: [address, reason, banned_ledger, banned_at, tx_hash]
+    Delegation:
+      type: object
+      properties:
+        reporter:
+          type: string
+        delegate:
+          type: string
+        set_ledger:
+          type: integer
+        set_at:
+          type: string
+          format: date-time
+        set_tx_hash:
+          type: string
+        active:
+          type: boolean
+        ended_ledger:
+          type: [integer, 'null']
+        ended_at:
+          type: [string, 'null']
+          format: date-time
+        ended_tx_hash:
+          type: [string, 'null']
+        end_reason:
+          type: [string, 'null']
+          enum: [revoked, replaced, null]
+      required: [reporter, delegate, set_ledger, set_at, set_tx_hash, active,
+                 ended_ledger, ended_at, ended_tx_hash, end_reason]
+    ReporterDelegation:
+      type: object
+      properties:
+        address:
+          type: string
+        delegate:
+          oneOf:
+            - $ref: '#/components/schemas/Delegation'
+            - type: 'null'
+        delegators:
+          type: array
+          items:
+            $ref: '#/components/schemas/Delegation'
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/Delegation'
+        history_total:
+          type: integer
+      required: [address, delegate, delegators, history, history_total]
+    ViewRefresh:
+      type: object
+      properties:
+        view:
+          type: string
+          example: latest_coverage
+        concurrently:
+          type: boolean
+        trigger:
+          type: string
+          example: api
+        started_at:
+          type: string
+          format: date-time
+        duration_ms:
+          type: integer
+      required: [view, concurrently, trigger, started_at, duration_ms]
+    MaterializedView:
+      type: object
+      properties:
+        name:
+          type: string
+          example: latest_coverage
+        populated:
+          type: boolean
+        concurrent_refresh_supported:
+          type: boolean
+        size_bytes:
+          type: integer
+        last_refresh:
+          oneOf:
+            - $ref: '#/components/schemas/ViewRefresh'
+            - type: 'null'
+      required: [name, populated, concurrent_refresh_supported, size_bytes, last_refresh]

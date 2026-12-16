@@ -156,6 +156,10 @@ progress logs to estimate the full range.
 | `GET /v1/reporters` | Active registered reporters |
 | `GET /v1/reporters?tier=auditor_signed&active=true&sort=score&order=desc&limit=100&offset=0` | Every registered reporter, active or revoked unless `active` is given, with the strongest reserve-report tier they have posted, their asset and report counts, and the registry's nullable `reputation_score` and `expires_at`. Sorts by `name`, `address`, `tier`, `score`, `expiry` or `updated_at`; pages with `next_offset`. |
 | `GET /v1/reporters?include_deleted=true` | Registered reporters. De-registered reporters are soft-deleted and left out unless `include_deleted=true`, which also reports their `deleted_at` |
+| `GET /v1/reporters/banned?limit=100&offset=0` | Permanently banned reporter addresses, newest ban first, with `X-Total-Count` and `next_offset`. Empty until the contracts emit a ban event. |
+| `GET /v1/reporters/{address}/delegation?limit=100` | Delegation relationships of an account or contract address: the `delegate` it appointed to post for it (or `null`), the `delegators` that currently delegate to it, and its appointment `history`, newest first. |
+| `GET /v1/admin/materialized-views` | Materialized views with size, whether they can be refreshed concurrently, and the last manual rebuild (admin token required) |
+| `POST /v1/admin/materialized-views/{name}/refresh?concurrently=true` | Rebuild a materialized view now, e.g. `latest_coverage` after a manual data fix (admin token required). `409` if a rebuild of that view is already running. |
 | `GET /v1/issuers?limit=50&covered=true&cursor=<opaque>` | Issuers derived from the listed assets, most assets first, each with its assets and their live coverage. `covered=true` keeps only issuers whose assets all carry a live figure at 100% or more (default limit 50, maximum 200). |
 | `GET /v1/changelog` | Breaking API changes per released version, newest first |
 | `GET /v1/breakdowns/{hash}` | Exact bytes of a supply breakdown that backs an on-chain snapshot |

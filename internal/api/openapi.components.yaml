@@ -50,6 +50,15 @@ parameters:
     schema:
       type: integer
       minimum: 1
+  Offset:
+    name: offset
+    in: query
+    required: false
+    description: Number of rows to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   InvalidRequest:
     description: Invalid request parameter
@@ -67,6 +76,8 @@ responses:
     description: Missing or invalid administrator token
   WebhooksNotConfigured:
     description: Webhook management is not configured
+  OpsNotConfigured:
+    description: Operations endpoints are disabled because WEBHOOK_ADMIN_TOKEN is not set
 schemas:
   NetworkInfo:
     type: object
@@ -321,3 +332,101 @@ schemas:
         example: "asset not listed"
     required:
       - error
+  BannedReporter:
+    type: object
+    properties:
+      address:
+        type: string
+        example: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4"
+      reason:
+        type: string
+      banned_ledger:
+        type: integer
+      banned_at:
+        type: string
+        format: date-time
+      tx_hash:
+        type: string
+    required: [address, reason, banned_ledger, banned_at, tx_hash]
+  Delegation:
+    type: object
+    properties:
+      reporter:
+        type: string
+      delegate:
+        type: string
+      set_ledger:
+        type: integer
+      set_at:
+        type: string
+        format: date-time
+      set_tx_hash:
+        type: string
+      active:
+        type: boolean
+      ended_ledger:
+        type: [integer, 'null']
+      ended_at:
+        type: [string, 'null']
+        format: date-time
+      ended_tx_hash:
+        type: [string, 'null']
+      end_reason:
+        type: [string, 'null']
+        enum: [revoked, replaced, null]
+    required: [reporter, delegate, set_ledger, set_at, set_tx_hash, active,
+               ended_ledger, ended_at, ended_tx_hash, end_reason]
+  ReporterDelegation:
+    type: object
+    properties:
+      address:
+        type: string
+      delegate:
+        oneOf:
+          - $ref: '#/components/schemas/Delegation'
+          - type: 'null'
+      delegators:
+        type: array
+        items:
+          $ref: '#/components/schemas/Delegation'
+      history:
+        type: array
+        items:
+          $ref: '#/components/schemas/Delegation'
+      history_total:
+        type: integer
+    required: [address, delegate, delegators, history, history_total]
+  ViewRefresh:
+    type: object
+    properties:
+      view:
+        type: string
+        example: latest_coverage
+      concurrently:
+        type: boolean
+      trigger:
+        type: string
+        example: api
+      started_at:
+        type: string
+        format: date-time
+      duration_ms:
+        type: integer
+    required: [view, concurrently, trigger, started_at, duration_ms]
+  MaterializedView:
+    type: object
+    properties:
+      name:
+        type: string
+        example: latest_coverage
+      populated:
+        type: boolean
+      concurrent_refresh_supported:
+        type: boolean
+      size_bytes:
+        type: integer
+      last_refresh:
+        oneOf:
+          - $ref: '#/components/schemas/ViewRefresh'
+          - type: 'null'
+    required: [name, populated, concurrent_refresh_supported, size_bytes, last_refresh]

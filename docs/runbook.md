@@ -43,6 +43,7 @@ documented below and prints a table of variable, expected type, current value
 | `HORIZON_URL` | preset | |
 | `STELLAR_NETWORK_PASSPHRASE` | preset | Must match the network, or signed posts are rejected. |
 | `HORIZON_CHECK_URL` | empty | Second, independently operated Horizon. Empty disables the cross-check. |
+| `BOND_CONTRACT_ID` | empty | Contract that emits coverage bond events. Set it to index bond deposits and forfeitures; look for `coverage bond indexing enabled` at startup. |
 | `START_LEDGER` | `0` | First ledger to ingest. `0` or a ledger in the future means "latest"; older than RPC retention is clamped. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. Ignored when `SUPPLY_POSTER_SECRET_NAME` is set. |
 | `SECRETS_PROVIDER` | `env` | `env`, `ssm` (AWS Systems Manager Parameter Store) or `gcp` (GCP Secret Manager). |
@@ -195,6 +196,20 @@ posting enabled` with the poster address. An invalid seed stops startup with
 
 **Rotate the poster key.** Register the new account as `SupplyPoster`, set the
 new secret, restart, confirm a post succeeds, then revoke the old reporter.
+
+**Rebuild a materialized view.** Ingestion refreshes `latest_coverage` after
+every batch. If rows were changed outside ingestion (a manual fix, a restore),
+rebuild it without waiting for the next batch:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $WEBHOOK_ADMIN_TOKEN" \
+  "$API/v1/admin/materialized-views/latest_coverage/refresh?concurrently=true"
+```
+
+`concurrently=true` keeps the view readable during the rebuild. `GET
+/v1/admin/materialized-views` lists the views and the last manual rebuild of
+each; every rebuild is recorded in `materialized_view_refreshes`. A second
+request for the same view while one runs answers `409`.
 
 **Ingestion stalled** (`last_event_age_seconds` high):
 
