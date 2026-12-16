@@ -159,6 +159,9 @@ func Decode(e protocol.EventInfo) (any, error) {
 	case EventThresholdsUpdated, EventThresholdsUpdated_:
 		return ThresholdsUpdated{Meta: meta}, d.wrap(e.ID, name)
 	default:
+		if ev, ok := decodeRegistryEvent(name, meta, &d, value); ok {
+			return ev, d.wrap(e.ID, name)
+		}
 		return nil, nil
 	}
 }
