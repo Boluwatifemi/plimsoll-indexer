@@ -181,6 +181,16 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		Metrics:     observations,
 		Log:         ingestLog,
 	}
+	// Coverage bond events come from the bond contract, when one is
+	// configured; without it ingestion follows the same contracts as before.
+	bondContractID, err := config.BondContractID()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	ingester.ContractIDs = worker.WithBondContract(ingester.ContractIDs, bondContractID)
+	if bondContractID != "" {
+		log.Info("coverage bond indexing enabled", "bond_contract_id", bondContractID)
+	}
 	// Every configured endpoint is asked for its latest ledger on each tick, so
 	// an endpoint that falls behind the others is visible before it serves
 	// stale events.
