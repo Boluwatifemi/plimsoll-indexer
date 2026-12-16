@@ -504,6 +504,9 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 			WHERE address = $1
 			  AND (updated_ledger, updated_event_id) <= ($2, $4)`,
 			e.Reporter, int64(e.Ledger), e.ClosedAt, e.ID)
+	default:
+		// Reporter delegation and coverage bond events (registry_ext.go).
+		tag, _, err = applyRegistryEvent(ctx, tx, ev)
 	}
 	if err != nil {
 		return false, fmt.Errorf("apply %T: %w", ev, err)
