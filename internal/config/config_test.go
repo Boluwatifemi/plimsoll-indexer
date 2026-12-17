@@ -7,14 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
-	"fmt"
-	"os"
-	"path/filepath"
-	"log/slog"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +28,9 @@ func TestEnvExampleDocumentsLoadVariables(t *testing.T) {
 		t.Fatalf("read .env.example: %v", err)
 	}
 
-	codeNames := regexp.MustCompile(`"([A-Z][A-Z0-9_]*)"`)
+	// Every variable the indexer reads has an underscore except PORT and
+	// NETWORK; requiring one keeps the report's column headings out.
+	codeNames := regexp.MustCompile(`"([A-Z][A-Z0-9]*_[A-Z0-9_]*|PORT|NETWORK|ENVIRONMENT)"`)
 	documentedNames := regexp.MustCompile(`(?m)^([A-Z][A-Z0-9_]*)=`)
 
 	documented := make(map[string]bool)
@@ -77,14 +75,13 @@ const testContract = "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
 
 func setBase(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET", "SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "RPC_URL", "RPC_URLS", "STELLAR_RPC_URLS", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY", "METRICS_ENABLED"} {
 	for _, k := range []string{
-		"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE",
-		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY",
-		"LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"NETWORK", "STELLAR_RPC_URL", "RPC_URL", "RPC_URLS", "STELLAR_RPC_URLS",
+		"HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE",
+		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET",
+		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
+		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
+		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
 	} {
 		t.Setenv(k, "")
 	}
@@ -305,6 +302,27 @@ func TestLoadDefaults(t *testing.T) {
 	if got.IngestWorkers != 2 {
 		t.Errorf("IngestWorkers = %d, want 2", got.IngestWorkers)
 	}
+	if got.ReporterStaleThreshold.String() != "720h0m0s" {
+		t.Errorf("ReporterStaleThreshold = %v, want 720h0m0s", got.ReporterStaleThreshold)
+	}
+	if got.ShutdownTimeout.String() != "30s" {
+		t.Errorf("ShutdownTimeout = %v, want 30s", got.ShutdownTimeout)
+	}
+	if got.RetentionDays != 365 {
+		t.Errorf("RetentionDays = %d, want 365", got.RetentionDays)
+	}
+	if got.Environment != "development" {
+		t.Errorf("Environment = %q, want development", got.Environment)
+	}
+	if got.GraphQLEnabled {
+		t.Error("GraphQLEnabled = true, want false by default")
+	}
+	if got.IsProduction() {
+		t.Error("IsProduction() = true, want false by default")
+	}
+	if got.MetricsEnabled {
+		t.Error("MetricsEnabled = true, want false by default")
+	}
 }
 
 func TestLoadIngestWorkers(t *testing.T) {
@@ -325,23 +343,6 @@ func TestLoadIngestWorkers(t *testing.T) {
 	}
 	if got.IngestWorkers != 1 {
 		t.Errorf("IngestWorkers = %d, want 1", got.IngestWorkers)
-	if got.ReporterStaleThreshold.String() != "720h0m0s" {
-		t.Errorf("ReporterStaleThreshold = %v, want 720h0m0s", got.ReporterStaleThreshold)
-	if got.ShutdownTimeout.String() != "30s" {
-		t.Errorf("ShutdownTimeout = %v, want 30s", got.ShutdownTimeout)
-	if got.RetentionDays != 365 {
-		t.Errorf("RetentionDays = %d, want 365", got.RetentionDays)
-	}
-	if got.Environment != "development" {
-		t.Errorf("Environment = %q, want development", got.Environment)
-	}
-	if got.GraphQLEnabled {
-		t.Error("GraphQLEnabled = true, want false by default")
-	}
-	if got.IsProduction() {
-		t.Error("IsProduction() = true, want false by default")
-	if got.MetricsEnabled {
-		t.Error("MetricsEnabled = true, want false by default")
 	}
 }
 
@@ -451,9 +452,6 @@ func TestWebhookConfig(t *testing.T) {
 
 	t.Setenv("WEBHOOK_ADMIN_TOKEN", "token")
 	t.Setenv("WEBHOOK_SIGNING_SECRET", "secret")
-func TestReporterStaleThresholdConfiguration(t *testing.T) {
-	setBase(t)
-	t.Setenv("REPORTER_STALE_THRESHOLD", "48h")
 	got, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -468,6 +466,16 @@ func TestReporterStaleThresholdConfiguration(t *testing.T) {
 	}
 	if got.WebhookInterval.String() != "1m0s" {
 		t.Errorf("WebhookInterval = %v, want 1m0s", got.WebhookInterval)
+	}
+}
+
+func TestReporterStaleThresholdConfiguration(t *testing.T) {
+	setBase(t)
+	t.Setenv("REPORTER_STALE_THRESHOLD", "48h")
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.ReporterStaleThreshold.String() != "48h0m0s" {
 		t.Errorf("ReporterStaleThreshold = %v, want 48h0m0s", got.ReporterStaleThreshold)
 	}
@@ -594,7 +602,7 @@ func TestDecimalCheckEnabled(t *testing.T) {
 // trailing whitespace trimmed, as a secret mounted by Docker or Kubernetes
 // typically ends in a newline.
 func TestPosterSecretFromFile(t *testing.T) {
-	const secret = "SCZANGBA5TTPJQS62SL7TURZT5FSZMR3TCZDWNBEBGCMQK3JLYLUVRMJ"
+	const secret = "SDI77RAE3QGECMUTGLLQMK47XU4ENI4I364MHOYZJLFLSSOWGOV5BR4B"
 	path := filepath.Join(t.TempDir(), "poster_secret")
 	if err := os.WriteFile(path, []byte(secret+"\n\r\n \t"), 0o600); err != nil {
 		t.Fatal(err)
@@ -632,6 +640,10 @@ func TestPosterSecretBothSet(t *testing.T) {
 	for _, want := range []string{"SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to mention %q", err.Error(), want)
+		}
+	}
+}
+
 // TestReportTableListsEveryVariable checks that a valid environment still
 // produces a full four-column table.
 func TestReportTableListsEveryVariable(t *testing.T) {
@@ -670,7 +682,7 @@ func TestPosterSecretFileMissing(t *testing.T) {
 // TestStringOmitsSecret verifies that formatting a Config never reveals the
 // poster secret, whether it came from the environment or a file.
 func TestStringOmitsSecret(t *testing.T) {
-	const secret = "SCZANGBA5TTPJQS62SL7TURZT5FSZMR3TCZDWNBEBGCMQK3JLYLUVRMJ"
+	const secret = "SDI77RAE3QGECMUTGLLQMK47XU4ENI4I364MHOYZJLFLSSOWGOV5BR4B"
 
 	t.Run("environment", func(t *testing.T) {
 		setBase(t)
@@ -701,6 +713,8 @@ func TestStringOmitsSecret(t *testing.T) {
 			t.Errorf("Config formatted with %%+v leaks the secret: %s", s)
 		}
 	})
+}
+
 // TestReportRedactsSecretValues checks that no secret reaches the table.
 func TestReportRedactsSecretValues(t *testing.T) {
 	setBase(t)
@@ -984,6 +998,8 @@ func TestConfigLogValueRedactsCredentials(t *testing.T) {
 			t.Errorf("log output %q missing %q", out, want)
 		}
 	}
+}
+
 func TestRetentionDaysAndGraphQL(t *testing.T) {
 	t.Run("zero keeps forever", func(t *testing.T) {
 		setBase(t)
@@ -1051,6 +1067,7 @@ func TestRetentionDaysAndGraphQL(t *testing.T) {
 		}
 	})
 }
+
 func TestLoadLogLevelsFallbackAndOverrides(t *testing.T) {
 	setBase(t)
 	t.Setenv("LOG_LEVEL", "warn")
@@ -1092,6 +1109,9 @@ func TestParseLogLevel(t *testing.T) {
 		if got := ParseLogLevel(tc.in); got != tc.want {
 			t.Errorf("ParseLogLevel(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
 func TestRPCEndpointsListTheConfiguredURLFirst(t *testing.T) {
 	setBase(t)
 	t.Setenv("STELLAR_RPC_URL", "https://primary.example")

@@ -280,8 +280,6 @@ func TestRateLimitTransportStopsWhenContextIsDone(t *testing.T) {
 		resp.Body.Close()
 	}
 	if err == nil {
-	if err == nil {
-		resp.Body.Close()
 		t.Fatal("expected the cancelled back-off to fail the request")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {

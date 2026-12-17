@@ -126,7 +126,7 @@ func TestVaultEndpointIntegration(t *testing.T) {
 		Code:   "PUSD",
 		Issuer: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4",
 	}
-	if err := db.ApplyEvents(ctx, "plimsoll-events", "cur-1", 100, []any{listed}); err != nil {
+	if err := db.ApplyEvents(ctx, "plimsoll-events", "cur-1", 100, nil, []any{listed}); err != nil {
 		t.Fatalf("apply asset_listed: %v", err)
 	}
 

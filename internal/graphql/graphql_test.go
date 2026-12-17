@@ -63,7 +63,7 @@ func (f *fakeReader) ReportHistory(_ context.Context, sac string, _ int) ([]cove
 	return out, nil
 }
 
-func (f *fakeReader) Reporters(context.Context) ([]coverage.Reporter, error) {
+func (f *fakeReader) Reporters(context.Context, bool) ([]coverage.Reporter, error) {
 	return []coverage.Reporter{{
 		Address: "GAUD", Role: coverage.RoleAuditor, Name: "Acme", UpdatedAt: testNow,
 	}}, nil

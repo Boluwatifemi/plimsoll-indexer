@@ -111,7 +111,7 @@ func (r *queryResolver) ReportHistory(ctx context.Context, sac string, limit *in
 
 // Reporters is the resolver for the reporters field.
 func (r *queryResolver) Reporters(ctx context.Context) ([]*Reporter, error) {
-	list, err := r.Store.Reporters(ctx)
+	list, err := r.Store.Reporters(ctx, false)
 	if err != nil {
 		return nil, err
 	}

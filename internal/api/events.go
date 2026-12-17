@@ -34,13 +34,13 @@ type streamEvent struct {
 // than delaying ingestion, and reconnects with Last-Event-ID to resume.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if s.Events == nil {
-		writeError(w, http.StatusServiceUnavailable, "event streaming is not configured")
+		writeErrorMessage(w, http.StatusServiceUnavailable, "event streaming is not configured")
 		return
 	}
 	sub, ok := s.Events.Subscribe()
 	if !ok {
 		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "too many event subscribers")
+		writeErrorMessage(w, http.StatusServiceUnavailable, "too many event subscribers")
 		return
 	}
 	defer sub.Close()
@@ -175,6 +175,8 @@ func renderEvent(ev any) (streamEvent, bool) {
 			Poster:        e.Poster,
 			TxHash:        e.TxHash,
 			Source:        "event",
+
+			ProtocolVersion: e.ProtocolVersion,
 		}))
 	case soroban.ReservePosted:
 		id = e.ID
@@ -189,6 +191,8 @@ func renderEvent(ev any) (streamEvent, bool) {
 			DocURI:   e.DocURI,
 			TxHash:   e.TxHash,
 			Source:   "event",
+
+			ProtocolVersion: e.ProtocolVersion,
 		}))
 	default:
 		// reporter_set and reporter_revoked are not part of the stream.

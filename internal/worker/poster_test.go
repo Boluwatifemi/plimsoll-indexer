@@ -97,7 +97,6 @@ func (f *fakeBreakdowns) DeleteUnconfirmedBreakdowns(_ context.Context, olderTha
 	return 0, f.pruneErr
 }
 
-type fakeLedger struct{ seq uint32 }
 // fakeLedger reports seq, advancing by step on each call so a test can model
 // an RPC catching up to Horizon.
 type fakeLedger struct {

@@ -17,6 +17,9 @@ type route struct {
 	// document is generated.
 	Doc    string
 	Handle func(*Server, http.ResponseWriter, *http.Request)
+	// ServedBy names the registered route whose handler also answers this one.
+	// Such an entry is documented but not registered itself.
+	ServedBy string
 }
 
 // routes returns the API's endpoints in the order they are documented.
@@ -43,21 +46,52 @@ responses:
             ingested_to_ledger:
               type: integer
               example: 42
+            last_event_ledger:
+              type: integer
+              example: 40
+            last_event_at:
+              type: [string, "null"]
+              format: date-time
+              example: "2026-10-05T11:58:30Z"
+            last_event_age_seconds:
+              type: [integer, "null"]
+              example: 90
           required:
             - status
             - ingested_to_ledger
+            - last_event_ledger
+            - last_event_at
+            - last_event_age_seconds
   '503':
-    description: Storage/database is unavailable
+    description: Storage is unreachable or the ingest cursor cannot be read
     content:
       application/json:
         schema:
-          type: object
-          properties:
-            status:
-              type: string
-              example: "db_unavailable"
-          required:
-            - status`,
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/metrics",
+			Handle:  (*Server).metrics,
+			Doc: `
+summary: Prometheus metrics
+description: >
+  Worker gauges such as RPC ledger drift, and with METRICS_ENABLED=true the
+  ingest, poster, request and Go runtime metrics.
+operationId: getMetrics
+responses:
+  '200':
+    description: Prometheus text exposition format
+    content:
+      text/plain:
+        schema:
+          type: string
+  '404':
+    description: Metrics are not enabled
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
@@ -76,6 +110,21 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/docs",
+			Handle:  (*Server).docsUI,
+			Doc: `
+summary: Interactive API documentation
+operationId: getDocs
+responses:
+  '200':
+    description: Swagger UI for this document
+    content:
+      text/html:
+        schema:
+          type: string`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/network",
 			Handle:  (*Server).network,
 			Doc: `
@@ -84,10 +133,30 @@ operationId: getNetworkInfo
 responses:
   '200':
     description: Network discovery parameters
+    headers:
+      ETag:
+        $ref: '#/components/headers/ETag'
     content:
       application/json:
         schema:
-          $ref: '#/components/schemas/NetworkInfo'`,
+          $ref: '#/components/schemas/NetworkInfo'
+  '304':
+    $ref: '#/components/responses/NotModified'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/version",
+			Handle:  (*Server).version,
+			Doc: `
+summary: Report the running build's version, commit and Go version
+operationId: getVersion
+responses:
+  '200':
+    description: Build information for the running indexer
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/BuildInfo'`,
 		},
 		{
 			Method:  "GET",
@@ -97,10 +166,73 @@ responses:
 summary: List all tracked assets with coverage and reports
 operationId: listAssets
 parameters:
-  - $ref: '#/components/parameters/MinTier'
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of assets to return (1-200)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 200
+      default: 50
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
 responses:
   '200':
     description: List of tracked assets
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/Asset'
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present only when another page exists
+          required:
+            - assets
+  '400':
+    description: Invalid request parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/search",
+			Handle:  (*Server).searchAssets,
+			Doc: `
+summary: Search listed assets by code or issuer
+description: Case-insensitive substring match, at most 20 assets.
+operationId: searchAssets
+parameters:
+  - name: q
+    in: query
+    required: true
+    description: Part of an asset code or issuer address
+    schema:
+      type: string
+      minLength: 1
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Matching assets
     content:
       application/json:
         schema:
@@ -117,6 +249,132 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/covered",
+			Handle:  (*Server).coveredAssets,
+			Doc: `
+summary: List only assets that are currently covered
+description: >
+  A shortcut for dashboards: the same Asset documents as /v1/assets,
+  filtered with the contract's is_covered rule (fresh supply and report,
+  coverage at least min_bps, report tier at least min_tier).
+  is_covered has no defaults on chain, so this endpoint supplies its
+  own: min_bps=10000 (100% backing) and max_age=24h.
+operationId: listCoveredAssets
+parameters:
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+  - name: min_bps
+    in: query
+    required: false
+    description: Minimum coverage in basis points (10000 = 100%)
+    schema:
+      type: integer
+      minimum: 0
+      maximum: 4294967295
+      default: 10000
+  - name: max_age
+    in: query
+    required: false
+    description: Maximum age of the supply snapshot and report, as a Go duration
+    schema:
+      type: string
+      example: "24h"
+      default: "24h"
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of assets to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of matching assets to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Covered assets
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/Asset'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
+          required:
+            - assets
+  '400':
+    description: Invalid query parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/assets/batch-covered",
+			Handle:  (*Server).batchCoverage,
+			Doc: `
+summary: Get coverage status for multiple assets
+operationId: batchAssetCoverage
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items:
+          type: string
+          pattern: '^C[A-Z2-7]{55}$'
+responses:
+  '200':
+    description: Coverage status for each requested asset, in request order
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                type: object
+                properties:
+                  sac:
+                    type: string
+                  coverage:
+                    oneOf:
+                      - $ref: '#/components/schemas/Coverage'
+                      - type: "null"
+                required: [sac, coverage]
+          required: [assets]
+  '400':
+    description: Empty, oversized, or invalid request body
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}",
 			Handle:  (*Server).getAsset,
 			Doc: `
@@ -124,18 +382,60 @@ summary: Get details, latest supply, reports, and coverage for a specific asset
 operationId: getAsset
 parameters:
   - $ref: '#/components/parameters/SAC'
-  - $ref: '#/components/parameters/MinTier'
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
 responses:
   '200':
     description: Asset details and current status
+    headers:
+      ETag:
+        $ref: '#/components/headers/ETag'
     content:
       application/json:
         schema:
           $ref: '#/components/schemas/Asset'
+  '304':
+    $ref: '#/components/responses/NotModified'
   '400':
-    $ref: '#/components/responses/InvalidRequest'
+    description: Invalid request parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   '404':
-    $ref: '#/components/responses/AssetNotFound'`,
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:   "HEAD",
+			Pattern:  "/v1/assets/{sac}",
+			Handle:   (*Server).headAsset,
+			ServedBy: "GET /v1/assets/{sac}",
+			Doc: `
+summary: Check whether an asset is listed
+operationId: headAsset
+description: >-
+  Returns 200 when the asset is listed and 404 when it is not, so clients
+  can check existence without downloading the full asset document. The
+  response never has a body.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: Asset is listed. No response body.
+  '400':
+    description: sac is not a contract strkey. No response body.
+  '404':
+    description: Asset is not listed. No response body.`,
 		},
 		{
 			Method:  "GET",
@@ -146,10 +446,25 @@ summary: Get historical supply snapshots for an asset
 operationId: getSupplyHistory
 parameters:
   - $ref: '#/components/parameters/SAC'
-  - $ref: '#/components/parameters/Limit'
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of snapshots to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
 responses:
   '200':
     description: Supply history snapshots
+    headers:
+      X-Total-Count:
+        description: Total number of matching supply snapshots, before applying limit.
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
     content:
       application/json:
         schema:
@@ -168,7 +483,11 @@ responses:
         schema:
           $ref: '#/components/schemas/ErrorResponse'
   '404':
-    $ref: '#/components/responses/AssetNotFound'`,
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
@@ -179,10 +498,25 @@ summary: Get historical reserve reports for an asset
 operationId: getReportHistory
 parameters:
   - $ref: '#/components/parameters/SAC'
-  - $ref: '#/components/parameters/Limit'
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of reports to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
 responses:
   '200':
     description: Reserve report history
+    headers:
+      X-Total-Count:
+        description: Total number of matching reserve reports, before applying limit.
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
     content:
       application/json:
         schema:
@@ -201,15 +535,565 @@ responses:
         schema:
           $ref: '#/components/schemas/ErrorResponse'
   '404':
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/reports/export.csv",
+			Handle:  (*Server).reportExport,
+			Doc: `
+summary: Export complete reserve report history for an asset
+operationId: exportReportHistory
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: from
+    in: query
+    required: false
+    description: Include reports posted on or after this UTC date
+    schema:
+      type: string
+      format: date
+  - name: to
+    in: query
+    required: false
+    description: Include reports posted through this UTC date
+    schema:
+      type: string
+      format: date
+responses:
+  '200':
+    description: CSV report history, paginated internally
+    headers:
+      Content-Disposition:
+        description: Indicates that the CSV is an attachment
+        schema:
+          type: string
+    content:
+      text/csv:
+        schema:
+          type: string
+          example: |-
+            ledger,timestamp,reporter,bps,tier,doc_uri
+            42,2026-10-05T12:00:00Z,G...,10200,issuer_signed,https://example.test/report
+  '400':
+    description: Invalid date parameter, or sac is not a contract strkey
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/covered",
+			Handle:  (*Server).covered,
+			Doc: `
+summary: Answer is_covered for one asset, with the reason
+description: >
+  Applies the contract's is_covered rule to the indexed figures. reason is one
+  of no_supply, no_report, stale_supply, stale_report, under_backed or covered.
+operationId: getAssetCovered
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+  - name: min_bps
+    in: query
+    required: false
+    description: Minimum coverage in basis points
+    schema:
+      type: integer
+      minimum: 0
+      default: 10000
+  - name: max_age
+    in: query
+    required: false
+    description: Maximum age of the supply snapshot and the report, as a Go duration
+    schema:
+      type: string
+      default: 24h
+responses:
+  '200':
+    description: The verdict and its reason
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            covered:
+              type: boolean
+            reason:
+              type: string
+              enum: [no_supply, no_report, stale_supply, stale_report, under_backed, covered]
+          required: [covered, reason]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
     $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/coverage",
+			Handle:  (*Server).coverageSeries,
+			Doc: `
+summary: Get a time series of coverage at a minimum tier
+description: >-
+  Each point uses the latest supply snapshot and the best report posted
+  at or before its instant, chosen with the same tier and basis-point
+  rules as coverage() on-chain. A point's coverage is null when no supply
+  snapshot or no qualifying report was known then.
+operationId: getCoverageSeries
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: from
+    in: query
+    required: false
+    description: Start of the series as an RFC 3339 timestamp (defaults to 24 hours before to)
+    schema:
+      type: string
+      format: date-time
+      example: "2026-11-24T12:00:00Z"
+  - name: to
+    in: query
+    required: false
+    description: End of the series as an RFC 3339 timestamp (defaults to now)
+    schema:
+      type: string
+      format: date-time
+      example: "2026-11-25T12:00:00Z"
+  - name: interval
+    in: query
+    required: false
+    description: Distance between points, from 5m to 7d; at most 1000 points per request
+    schema:
+      type: string
+      pattern: '^[0-9]+(m|h|d)$'
+      default: 1h
+      example: "1h"
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+responses:
+  '200':
+    description: Coverage time series, oldest point first
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/CoverageSeries'
+  '400':
+    description: Invalid sac, min_tier, timestamp, interval, or more than 1000 points
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/coverage/now",
+			Handle:  (*Server).coverageNow,
+			Doc: `
+summary: Get the current coverage figure without the asset document
+operationId: getCoverageNow
+description: >-
+  Returns the bps, tier, as_of and reporter of the live reserve report the
+  coverage-ledger contract selects: the newest report per tier, ties going
+  to the stronger tier, with bps rounded by the contract's own rule. It is
+  the same figure as coverage on /v1/assets/{sac}, without the supply,
+  reports and history payload.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: Current coverage figure
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/CoverageNow'
+  '400':
+    description: sac is not a contract strkey
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Asset is not listed, or no live report exists to measure coverage
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/disputes",
+			Handle:  (*Server).disputeHistory,
+			Doc: `
+summary: List disputes for an asset
+description: >
+  Returns disputes opened against the asset's reserve reports, newest
+  first. A dispute is keyed by the report's as_of timestamp and records
+  the reporter who signed the report and the watcher who challenged it.
+  The current contracts do not emit dispute events yet
+  (plimsoll-contracts#91); until a deployment does, the list is empty.
+operationId: listAssetDisputes
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: status
+    in: query
+    required: false
+    description: Restrict to open or resolved disputes; omit for both
+    schema:
+      type: string
+      enum: [open, resolved]
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of disputes to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of disputes to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Disputes for the asset
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            disputes:
+              type: array
+              items:
+                $ref: '#/components/schemas/Dispute'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
+          required:
+            - disputes
+  '400':
+    description: Invalid status, limit, offset, or sac
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/credibility-weights",
+			Handle:  (*Server).credibilityWeights,
+			Doc: `
+summary: Get each reporter's share of the stake behind an asset's reports
+description: >
+  Lists the reporters who have posted a reserve report for the asset at
+  min_tier or stronger and are still registered, with the stake the reporter
+  registry tracks for them and their share of the total, largest first. A
+  reporter whose stake is not known is listed with null stake and weight_bps and
+  left out of total_stake. Informational: the contract's coverage figure is not
+  weighted by stake.
+operationId: getCredibilityWeights
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Stake-weighted share per reporter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/CredibilityWeights'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/vault",
+			Handle:  (*Server).getAssetVault,
+			Doc: `
+summary: Get indexed vault metadata for an asset
+operationId: getAssetVault
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: Vault metadata for the asset
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/Vault'
+  '400':
+    description: sac is not a contract strkey
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: No vault indexed for the asset
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/audit",
+			Handle:  (*Server).auditHistory,
+			Doc: `
+summary: Get the coverage audit trail for an asset
+operationId: getAssetAudit
+description: >-
+  Returns indexed asset listing, supply-posted, and report-posted events
+  ordered by ledger and event ID ascending. Retractions, disputes,
+  threshold changes, and alias changes are not currently indexed.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of events to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned by the previous page
+    schema:
+      type: string
+responses:
+  '200':
+    description: Audit events in ascending ledger order
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            events:
+              type: array
+              items:
+                $ref: '#/components/schemas/AuditEvent'
+            next_cursor:
+              type: string
+          required:
+            - events
+  '400':
+    description: Invalid cursor, limit, or SAC
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Asset not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/issuers",
+			Handle:  (*Server).listIssuers,
+			Doc: `
+summary: List indexed issuers with their assets and coverage status
+operationId: listIssuers
+description: >-
+  Issuers are derived from the listed assets. They are ordered by asset
+  count, most first, and ties are broken by issuer address. An issuer is
+  covered only when every one of its assets has a live coverage figure
+  and all of them are at 100% or more.
+parameters:
+  - name: covered
+    in: query
+    required: false
+    description: Keep only issuers that are covered (true) or only those that are not (false)
+    schema:
+      type: boolean
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of issuers to return (1-200)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 200
+      default: 50
+  - name: cursor
+    in: query
+    required: false
+    description: Opaque cursor returned as next_cursor by a previous page
+    schema:
+      type: string
+responses:
+  '200':
+    description: List of indexed issuers
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            issuers:
+              type: array
+              items:
+                $ref: '#/components/schemas/Issuer'
+            next_cursor:
+              type: string
+              description: Opaque cursor for the next page, present only when another page exists
+          required:
+            - issuers
+  '400':
+    description: Invalid request parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/issuers/{issuer}/toml",
+			Handle:  (*Server).getIssuerToml,
+			Doc: `
+summary: Get the latest cached stellar.toml snapshot for an issuer
+operationId: getIssuerToml
+parameters:
+  - name: issuer
+    in: path
+    required: true
+    description: Stellar issuer account public key
+    schema:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+      example: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4"
+responses:
+  '200':
+    description: Latest cached stellar.toml snapshot
+    headers:
+      Last-Modified:
+        description: HTTP-date timestamp when the snapshot was most recently fetched
+        schema:
+          type: string
+          example: "Tue, 24 Nov 2026 15:00:00 GMT"
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/IssuerTomlSnapshot'
+  '400':
+    description: issuer is not a Stellar account public key
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Issuer has not been synced yet
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
 			Pattern: "/v1/reporters",
 			Handle:  (*Server).reporters,
 			Doc: `
-summary: List registered reporters and their roles
+summary: List registered reporters, their strongest report tier and counts
 operationId: listReporters
+description: >
+  Returns the registry's active reporters. Revoked reporters are soft-deleted
+  and returned only with include_deleted=true or active=false. tier is the strongest reserve-report tier
+  the reporter has posted (null when they have never posted one), and
+  asset_count and report_count are derived from the reserve reports
+  they signed. reputation_score and expires_at are registry fields
+  that current contract deployments do not expose, so they are null until
+  a registry version provides them (plimsoll-contracts#72 and #92).
+parameters:
+  - name: tier
+    in: query
+    required: false
+    description: Only reporters whose strongest report is at this tier
+    schema:
+      type: string
+      enum: ['1', '2', '3', transcribed, issuer_signed, auditor_signed]
+  - name: active
+    in: query
+    required: false
+    description: >
+      true for active reporters only, false for revoked ones only.
+    schema:
+      type: boolean
+  - name: include_deleted
+    in: query
+    required: false
+    description: Include reporters the registry de-registered, which are soft-deleted rather than removed
+    schema:
+      type: boolean
+      default: false
+  - name: sort
+    in: query
+    required: false
+    description: Sort column; missing scores and expiries sort last
+    schema:
+      type: string
+      enum: [name, address, tier, score, expiry, updated_at]
+      default: name
+  - name: order
+    in: query
+    required: false
+    schema:
+      type: string
+      enum: [asc, desc]
+      default: asc
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of reporters to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of reporters to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   '200':
     description: List of registered reporters
@@ -222,8 +1106,68 @@ responses:
               type: array
               items:
                 $ref: '#/components/schemas/Reporter'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
           required:
-            - reporters`,
+            - reporters
+  '400':
+    description: Invalid query parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/changelog",
+			Handle:  (*Server).changelog,
+			Doc: `
+summary: List breaking changes per released API version
+operationId: getChangelog
+description: >-
+  Machine-readable changelog, newest version first, generated from the
+  hand-maintained CHANGELOG.yaml. Each version lists the changes that
+  break existing clients: removed fields, renamed endpoints and new
+  required parameters.
+responses:
+  '200':
+    description: Breaking changes per version, newest first
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            changelog:
+              type: array
+              items:
+                $ref: '#/components/schemas/ChangelogEntry'
+          required:
+            - changelog`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/stats",
+			Handle:  (*Server).stats,
+			Doc: `
+summary: Aggregate indexer statistics
+description: >-
+  Counts across the indexed set. The response is cached in memory for up
+  to 60 seconds, so values may lag the database by that much.
+operationId: getStats
+responses:
+  '200':
+    description: Aggregate statistics
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/Stats'
+  '500':
+    description: Statistics could not be read
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
@@ -378,14 +1322,25 @@ responses:
 summary: Get raw supply breakdown by hash
 operationId: getBreakdown
 parameters:
-  - $ref: '#/components/parameters/BreakdownHash'
+  - name: hash
+    in: path
+    required: true
+    description: SHA-256 breakdown hash, 64 hex characters
+    schema:
+      type: string
+      pattern: '^[0-9a-fA-F]{64}$'
 responses:
   '200':
     description: Raw JSON breakdown served verbatim
+    headers:
+      ETag:
+        $ref: '#/components/headers/ETag'
     content:
       application/json:
         schema:
           type: object
+  '304':
+    $ref: '#/components/responses/NotModified'
   '400':
     description: Hash is not 64 hex characters
     content:
@@ -400,14 +1355,59 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
+			Method:  "GET",
+			Pattern: "/v1/events",
+			Handle:  (*Server).events,
+			Doc: `
+summary: Stream ingested contract events as server-sent events
+operationId: streamEvents
+description: |
+  Emits asset_listed, supply_posted and reserve_posted frames as
+  they commit during ingestion, so a client does not have to poll. Each
+  frame's data is the same JSON the corresponding REST resource serves.
+  Send the id of the last frame received as Last-Event-ID when
+  reconnecting to replay missed events from storage. : keepalive
+  comments are sent on idle connections.
+parameters:
+  - name: Last-Event-ID
+    in: header
+    required: false
+    description: Event id to resume after; the last id the client received.
+    schema:
+      type: string
+      example: "0023421401557905408-0000000000"
+responses:
+  '200':
+    description: >-
+      Server-sent event stream. Frames carry an id, an event name
+      (asset_listed, supply_posted or reserve_posted) and a single
+      JSON data line.
+    content:
+      text/event-stream:
+        schema:
+          type: string
+  '503':
+    description: Streaming is not configured, or the subscriber cap is reached
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
 			Method:  "POST",
 			Pattern: "/v1/webhooks",
 			Handle:  (*Server).createWebhook,
 			Doc: `
-summary: Register an issuer TOML change webhook
+summary: Register an issuer TOML change webhook endpoint
 operationId: createWebhook
+description: >-
+  Registers one HTTPS endpoint for the authenticated API key. A key may
+  register up to 10 endpoints; every event is delivered to all of them.
+  The signing secret is shown only in this response. Endpoints created
+  before endpoints were keyed remain visible to every key.
 security:
   - WebhookAdminAuth: []
+  - WebhookOwnerAuth: []
 requestBody:
   required: true
   content:
@@ -434,16 +1434,30 @@ responses:
         schema:
           $ref: '#/components/schemas/ErrorResponse'
   '401':
-    $ref: '#/components/responses/Unauthorized'
+    description: Missing or invalid API key
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '422':
+    description: The key already has 10 registered endpoints
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   '503':
-    $ref: '#/components/responses/WebhooksNotConfigured'`,
+    description: Webhook management is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",
 			Pattern: "/v1/webhooks",
 			Handle:  (*Server).listWebhooks,
 			Doc: `
-summary: List registered webhooks without their secrets
+summary: List the authenticated key's webhooks and their delivery state
 operationId: listWebhooks
 security:
   - WebhookAdminAuth: []
@@ -461,7 +1475,129 @@ responses:
                 $ref: '#/components/schemas/Webhook'
           required: [webhooks]
   '401':
+    description: Missing or invalid administrator token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Webhook management is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/webhooks/{id}/dlq",
+			Handle:  (*Server).listWebhookDLQ,
+			Doc: `
+summary: List failed webhook deliveries (dead letters)
+description: |
+  deliveries are the payloads that exhausted their retries, newest first;
+  their ids are what the retry endpoint takes. failed_attempts is the log of
+  every failed request, with the latency measured from sending the request to
+  receiving the complete response.
+operationId: listWebhookDLQ
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema:
+      type: integer
+      minimum: 1
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of rows to return in each list (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+responses:
+  '200':
+    description: Failed webhook deliveries
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            deliveries:
+              type: array
+              items:
+                $ref: '#/components/schemas/WebhookDLQ'
+            failed_attempts:
+              type: array
+              items:
+                $ref: '#/components/schemas/WebhookDelivery'
+          required: [deliveries, failed_attempts]
+  '400':
+    description: Invalid webhook id or limit
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '401':
+    description: Missing or invalid administrator token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Webhook not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Webhook management is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/webhooks/{id}/dlq/{delivery_id}/retry",
+			Handle:  (*Server).retryWebhookDLQ,
+			Doc: `
+summary: Redeliver one dead-lettered webhook payload
+operationId: retryWebhookDLQ
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - $ref: '#/components/parameters/WebhookID'
+  - name: delivery_id
+    in: path
+    required: true
+    schema:
+      type: integer
+      minimum: 1
+responses:
+  '200':
+    description: The endpoint accepted the payload and the entry was removed
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: delivered
+          required: [status]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
     $ref: '#/components/responses/Unauthorized'
+  '404':
+    description: No such dead-letter entry
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   '503':
     $ref: '#/components/responses/WebhooksNotConfigured'`,
 		},
@@ -470,21 +1606,139 @@ responses:
 			Pattern: "/v1/webhooks/{id}",
 			Handle:  (*Server).deleteWebhook,
 			Doc: `
-summary: Delete a registered webhook
+summary: Delete a webhook owned by the API key
 operationId: deleteWebhook
 security:
   - WebhookAdminAuth: []
+  - WebhookOwnerAuth: []
 parameters:
-  - $ref: '#/components/parameters/WebhookID'
+  - name: id
+    in: path
+    required: true
+    schema:
+      type: integer
+      minimum: 1
 responses:
   '204':
     description: Webhook deleted
   '400':
     description: Invalid webhook ID
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   '401':
-    $ref: '#/components/responses/Unauthorized'
+    description: Missing or invalid API key
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '403':
+    description: The API key does not own this webhook
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   '404':
-    description: Webhook not found`,
+    description: Webhook not found or already deleted
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/coverage-webhooks",
+			Handle:  (*Server).createCoverageWebhook,
+			Doc: `
+summary: Register a coverage-threshold webhook
+description: >-
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. When the
+  asset's coverage falls below min_bps, using reports of at least
+  min_tier, the indexer POSTs JSON to url with
+  X-Plimsoll-Signature: sha256=<hex HMAC-SHA256 of the body keyed with
+  WEBHOOK_SIGNING_SECRET> and X-Plimsoll-Delivery: <delivery id>.
+  One alert is sent per crossing, re-armed when coverage recovers;
+  failed deliveries are retried with exponential backoff, at most five
+  attempts in total.
+operationId: createCoverageWebhook
+security:
+  - WebhookAdminAuth: []
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        $ref: '#/components/schemas/CoverageWebhookRequest'
+responses:
+  '201':
+    description: Webhook registered
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/CoverageWebhook'
+  '400':
+    description: Invalid body or thresholds
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Webhook administration is disabled
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "DELETE",
+			Pattern: "/v1/coverage-webhooks/{id}",
+			Handle:  (*Server).deleteCoverageWebhook,
+			Doc: `
+summary: Remove a webhook registration
+description: 'Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>.'
+operationId: deleteCoverageWebhook
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema:
+      type: integer
+responses:
+  '204':
+    description: Webhook and its delivery log removed
+  '400':
+    description: Invalid id
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: Webhook not found
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Webhook administration is disabled
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 	}
 }

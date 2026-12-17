@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"testing"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
 
 func TestCheckSupplyDropTriggers(t *testing.T) {

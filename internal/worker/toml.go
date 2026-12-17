@@ -22,7 +22,6 @@ type tomlFetcher interface {
 type tomlStore interface {
 	ListAssets(context.Context) ([]coverage.Asset, error)
 	SaveToml(context.Context, string, []byte, string, time.Time) error
-	SaveIssuerTomlSnapshot(context.Context, string, string, string, time.Time) (string, bool, error)
 	RecordAttestation(context.Context, string, string, string, time.Time) error
 	SaveIssuerTomlSnapshotWithContent(context.Context, string, string, string, string, time.Time) (string, bool, error)
 }
@@ -50,7 +49,8 @@ type TomlSync struct {
 	// MaxAge is how long a lookup result is kept before it is refreshed.
 	MaxAge time.Duration
 	Log    *slog.Logger
-	// Now returns the current time. Tests inject a fixed clock.
+	// Now returns the current time; nil means time.Now. Tests inject a fixed
+	// clock.
 	Now func() time.Time
 }
 
@@ -59,7 +59,11 @@ func (t *TomlSync) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list assets: %w", err)
 	}
-	now := t.Now().UTC()
+	clock := t.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock().UTC()
 	for _, a := range assets {
 		if a.TomlCheckedAt != nil && now.Sub(*a.TomlCheckedAt) < t.MaxAge {
 			continue
@@ -128,7 +132,6 @@ func (t *TomlSync) checkAttestation(ctx context.Context, a coverage.Asset, info 
 	}
 }
 
-func (t *TomlSync) lookup(ctx context.Context, code, issuer string) (stellartoml.Info, string, error) {
 func (t *TomlSync) lookup(ctx context.Context, code, issuer string) (stellartoml.Snapshot, error) {
 	domain, err := t.Horizon.HomeDomain(ctx, issuer)
 	if err != nil {

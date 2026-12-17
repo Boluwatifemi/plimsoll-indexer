@@ -22,7 +22,7 @@ services:
     ports:
       - "8080:8080"
     healthcheck:
-      test: ["/plimsoll-indexer", "healthcheck"]
+      test: ["CMD", "/plimsoll-indexer", "healthcheck"]
       interval: 30s
       timeout: 5s
       start_period: 10s

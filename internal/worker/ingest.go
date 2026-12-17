@@ -22,7 +22,6 @@ const (
 	// from cursorName so the tight reporter loop and the main ingest loop do
 	// not move each other's position.
 	reporterCursorName = "reporters"
-	pageLimit          = 200
 	// CursorName is the ingest cursor the indexer resumes from.
 	CursorName = "plimsoll-events"
 	cursorName = CursorName
@@ -41,7 +40,6 @@ type eventSource = EventSource
 type eventStore interface {
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, raw []soroban.RawEvent, events []any) error
-	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, events []any) error
 	LatestReporterReports(ctx context.Context) ([]store.ReporterLatestReport, error)
 }
 
@@ -51,30 +49,31 @@ type ingestMetrics interface {
 
 // Ingester copies Plimsoll contract events from RPC into Postgres.
 type Ingester struct {
-	RPC         EventSource
+	RPC EventSource
+	// RPCs, when set, is every endpoint in failover order and takes precedence
+	// over RPC. RPCURLs names them in logs.
 	RPCs        []EventSource
 	RPCURLs     []string
 	Store       eventStore
 	ContractIDs []string
 	// RegistryID is the reporter registry contract. RunReporters watches it
 	// alone, on its own cursor, so registrations are indexed promptly.
-	RegistryID  string
-	StartLedger uint32
-	Workers     int
-	Log         *slog.Logger
-	currentRPC  int
-	reportTimes []time.Time
-	RPC                    eventSource
-	Store                  eventStore
-	ContractIDs            []string
+	RegistryID             string
 	StartLedger            uint32
+	Workers                int
 	ReporterStaleThreshold time.Duration
 	Log                    *slog.Logger
 	// OnProgress, when set, is called after each page with the ledger the
 	// scan has reached. Reindex uses it to report progress every 1 000
 	// ledgers; normal ingestion leaves it nil.
 	OnProgress func(scannedLedger uint32)
-	Metrics     ingestMetrics
+	Metrics    ingestMetrics
+
+	// mu guards the fields below: contract streams are ingested concurrently.
+	mu sync.Mutex
+	// currentRPC indexes the endpoint in RPCs that answered last.
+	currentRPC  int
+	reportTimes []time.Time
 }
 
 // Run pulls every available page once. Call it on a ticker.
@@ -84,7 +83,10 @@ func (in *Ingester) Run(ctx context.Context) error {
 		return nil
 	}
 	if len(contractIDs) == 1 {
-		return in.runStream(ctx, store.LegacyIngestCursorName, contractIDs, store.Progress{})
+		if err := in.runStream(ctx, store.LegacyIngestCursorName, contractIDs, store.Progress{}); err != nil {
+			return err
+		}
+		return in.checkStaleReporters(ctx)
 	}
 
 	legacyProgress, err := in.Store.Progress(ctx, store.LegacyIngestCursorName)
@@ -139,7 +141,7 @@ func (in *Ingester) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ingest streams: %w", err)
 	}
-	return nil
+	return in.checkStaleReporters(ctx)
 }
 
 type ingestStream struct {
@@ -167,7 +169,7 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 	}
 	latestLedger := progress.ScannedLedger
 	if in.Metrics != nil {
-		latest, err := in.RPC.GetLatestLedger(ctx)
+		latest, err := in.getLatestLedger(ctx)
 		if err != nil {
 			in.Log.Warn("could not refresh ingest metrics", "err", err)
 		} else {
@@ -237,24 +239,12 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 				metrics.IngestLagLedgers.Set(0)
 			}
 		}
-		for _, ev := range decoded {
-			switch ev.(type) {
-			case soroban.AssetListed:
-				metrics.EventsIngestedTotal.WithLabelValues("asset_listed").Inc()
-			case soroban.SupplyPosted:
-				metrics.EventsIngestedTotal.WithLabelValues("supply_posted").Inc()
-			case soroban.ReservePosted:
-				metrics.EventsIngestedTotal.WithLabelValues("reserve_posted").Inc()
-				metrics.ReportsIngestedTotal.Inc()
-				in.recordReportTime(time.Now())
-			case soroban.ReporterSet:
-				metrics.EventsIngestedTotal.WithLabelValues("reporter_set").Inc()
-			case soroban.ReporterRevoked:
-				metrics.EventsIngestedTotal.WithLabelValues("reporter_revoked").Inc()
+		in.countEvents(decoded)
 		if in.OnProgress != nil {
 			if c, err := protocol.ParseCursor(resp.Cursor); err == nil {
 				in.OnProgress(c.Ledger)
 			}
+		}
 		if resp.LatestLedger > latestLedger {
 			latestLedger = resp.LatestLedger
 		}
@@ -266,7 +256,29 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		}
 		cursor = resp.Cursor
 		if len(resp.Events) < pageLimit {
-			return in.checkStaleReporters(ctx)
+			return nil
+		}
+	}
+}
+
+// countEvents updates the process-wide ingest counters for one applied page.
+func (in *Ingester) countEvents(events []any) {
+	for _, ev := range events {
+		switch ev.(type) {
+		case soroban.AssetListed:
+			metrics.EventsIngestedTotal.WithLabelValues("asset_listed").Inc()
+		case soroban.SupplyPosted:
+			metrics.EventsIngestedTotal.WithLabelValues("supply_posted").Inc()
+		case soroban.ReservePosted:
+			metrics.EventsIngestedTotal.WithLabelValues("reserve_posted").Inc()
+			metrics.ReportsIngestedTotal.Inc()
+			in.recordReportTime(time.Now())
+		case soroban.ReporterSet:
+			metrics.EventsIngestedTotal.WithLabelValues("reporter_set").Inc()
+		case soroban.ReporterRevoked:
+			metrics.EventsIngestedTotal.WithLabelValues("reporter_revoked").Inc()
+		case soroban.StakeChanged:
+			metrics.EventsIngestedTotal.WithLabelValues("stake_changed").Inc()
 		}
 	}
 }
@@ -314,7 +326,7 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 			req.StartLedger = start
 		}
 
-		resp, err := in.RPC.GetEvents(ctx, req)
+		resp, err := in.getEvents(ctx, req)
 		if err != nil {
 			if cursor != "" && !recovered && outsideRetention(err) {
 				in.Log.Warn("reporter cursor is older than RPC retention; restarting from the oldest ledger RPC serves",
@@ -354,7 +366,11 @@ func reporterEvents(events []any) []any {
 		}
 	}
 	return out
+}
+
 func (in *Ingester) recordReportTime(now time.Time) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
 	cutoff := now.Add(-time.Minute)
 	valid := 0
 	for _, t := range in.reportTimes {
@@ -365,6 +381,8 @@ func (in *Ingester) recordReportTime(now time.Time) {
 	}
 	in.reportTimes = append(in.reportTimes[:valid], now)
 	metrics.ReportsPerMinute.Set(float64(len(in.reportTimes)))
+}
+
 func (in *Ingester) checkStaleReporters(ctx context.Context) error {
 	if in.ReporterStaleThreshold == 0 {
 		return nil
@@ -422,8 +440,6 @@ func decodePage(events []protocol.EventInfo) ([]soroban.RawEvent, []any, error) 
 
 // startLedger clamps the configured start to RPC's retention window.
 func (in *Ingester) startLedger(ctx context.Context, contractIDs []string) (uint32, error) {
-	latest, err := in.RPC.GetLatestLedger(ctx)
-func (in *Ingester) startLedger(ctx context.Context) (uint32, error) {
 	latest, err := in.getLatestLedger(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("getLatestLedger: %w", err)
@@ -463,35 +479,36 @@ func (in *Ingester) endpointName(i int) string {
 	return fmt.Sprintf("endpoint-%d", i)
 }
 
-func (in *Ingester) getEvents(ctx context.Context, req protocol.GetEventsRequest) (protocol.GetEventsResponse, error) {
+// failover runs call against the endpoint that answered last, then the others
+// in order, and remembers the one that worked. An error every endpoint would
+// give the same answer to (a ledger outside retention) is returned at once.
+func failover[T any](ctx context.Context, in *Ingester, call func(EventSource) (T, error)) (T, error) {
+	var zero T
 	srcs := in.sources()
-	if len(srcs) <= 1 {
-		src := in.RPC
-		if len(srcs) == 1 {
-			src = srcs[0]
-		}
-		if src == nil {
-			return protocol.GetEventsResponse{}, errors.New("no RPC source configured")
-		}
-		return src.GetEvents(ctx, req)
+	switch len(srcs) {
+	case 0:
+		return zero, errors.New("no RPC source configured")
+	case 1:
+		return call(srcs[0])
 	}
 
+	in.mu.Lock()
 	start := in.currentRPC
+	in.mu.Unlock()
 	n := len(srcs)
 	var lastErr error
-	for i := 0; i < n; i++ {
+	for i := range n {
 		idx := (start + i) % n
-		resp, err := srcs[idx].GetEvents(ctx, req)
+		resp, err := call(srcs[idx])
 		if err == nil {
-			in.currentRPC = idx
-			in.RPC = srcs[idx]
+			in.setCurrentRPC(idx)
 			return resp, nil
 		}
 		if ctx.Err() != nil {
-			return protocol.GetEventsResponse{}, ctx.Err()
+			return zero, ctx.Err()
 		}
 		if outsideRetention(err) {
-			return protocol.GetEventsResponse{}, err
+			return zero, err
 		}
 		lastErr = err
 		next := (idx + 1) % n
@@ -500,52 +517,25 @@ func (in *Ingester) getEvents(ctx context.Context, req protocol.GetEventsRequest
 			"next_endpoint", in.endpointName(next),
 			"error", err,
 		)
-		in.currentRPC = next
-		in.RPC = srcs[next]
 	}
-	in.currentRPC = 0
-	in.RPC = srcs[0]
-	return protocol.GetEventsResponse{}, fmt.Errorf("all %d RPC endpoints failed: %w", n, lastErr)
+	in.setCurrentRPC(0)
+	return zero, fmt.Errorf("all %d RPC endpoints failed: %w", n, lastErr)
+}
+
+func (in *Ingester) setCurrentRPC(idx int) {
+	in.mu.Lock()
+	in.currentRPC = idx
+	in.mu.Unlock()
+}
+
+func (in *Ingester) getEvents(ctx context.Context, req protocol.GetEventsRequest) (protocol.GetEventsResponse, error) {
+	return failover(ctx, in, func(src EventSource) (protocol.GetEventsResponse, error) {
+		return src.GetEvents(ctx, req)
+	})
 }
 
 func (in *Ingester) getLatestLedger(ctx context.Context) (protocol.GetLatestLedgerResponse, error) {
-	srcs := in.sources()
-	if len(srcs) <= 1 {
-		src := in.RPC
-		if len(srcs) == 1 {
-			src = srcs[0]
-		}
-		if src == nil {
-			return protocol.GetLatestLedgerResponse{}, errors.New("no RPC source configured")
-		}
+	return failover(ctx, in, func(src EventSource) (protocol.GetLatestLedgerResponse, error) {
 		return src.GetLatestLedger(ctx)
-	}
-
-	start := in.currentRPC
-	n := len(srcs)
-	var lastErr error
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		resp, err := srcs[idx].GetLatestLedger(ctx)
-		if err == nil {
-			in.currentRPC = idx
-			in.RPC = srcs[idx]
-			return resp, nil
-		}
-		if ctx.Err() != nil {
-			return protocol.GetLatestLedgerResponse{}, ctx.Err()
-		}
-		lastErr = err
-		next := (idx + 1) % n
-		in.Log.Warn("rpc endpoint connection failure, failing over to next endpoint",
-			"failed_endpoint", in.endpointName(idx),
-			"next_endpoint", in.endpointName(next),
-			"error", err,
-		)
-		in.currentRPC = next
-		in.RPC = srcs[next]
-	}
-	in.currentRPC = 0
-	in.RPC = srcs[0]
-	return protocol.GetLatestLedgerResponse{}, fmt.Errorf("all %d RPC endpoints failed: %w", n, lastErr)
+	})
 }

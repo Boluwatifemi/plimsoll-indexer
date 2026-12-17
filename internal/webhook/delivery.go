@@ -7,36 +7,33 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
+// deliveryStore is the storage surface the dispatcher needs.
 type deliveryStore interface {
 	ListWebhooks(context.Context) ([]store.Webhook, error)
-	RecordWebhookDelivery(ctx context.Context, id int64, at time.Time, failure string) error
 	GetWebhook(context.Context, int64) (store.Webhook, bool, error)
+	// RecordWebhookDelivery updates the endpoint's delivery counters once per
+	// event; RecordWebhookAttempt logs every request with its latency.
+	RecordWebhookDelivery(ctx context.Context, id int64, at time.Time, failure string) error
+	RecordWebhookAttempt(context.Context, store.WebhookDelivery) error
 	CreateWebhookDLQ(context.Context, int64, []byte, string, int) error
-	ListWebhookDLQ(context.Context, int64, int) ([]store.WebhookDLQ, error)
 	GetWebhookDLQ(context.Context, int64, int64) (store.WebhookDLQ, bool, error)
 	UpdateWebhookDLQFailure(context.Context, int64, int64, string, int) (bool, error)
 	DeleteWebhookDLQ(context.Context, int64, int64) (bool, error)
 }
 
+// maxRetries is how many times a failed delivery is tried again before it goes
+// to the dead-letter queue.
 const maxRetries = 3
-// deliveryRecorder is optional so a read-only store can still be used to
-// enumerate subscriptions; production stores record every attempt.
-type deliveryRecorder interface {
-	RecordWebhookDelivery(context.Context, store.WebhookDelivery) error
-}
 
 type Dispatcher struct {
-	Store  deliveryStore
-	Codec  *SecretCodec
-	Client *http.Client
-	Now    func() time.Time
-	Store      subscriptionStore
+	Store      deliveryStore
 	Codec      *SecretCodec
 	Client     *http.Client
 	Now        func() time.Time
@@ -53,16 +50,6 @@ type TOMLChangedPayload struct {
 }
 
 func NewDispatcher(db deliveryStore, codec *SecretCodec) *Dispatcher {
-type SupplyDropPayload struct {
-	Event        string    `json:"event"`
-	SAC          string    `json:"sac"`
-	Previous     string    `json:"previous"`
-	Current      string    `json:"current"`
-	DropFraction float64   `json:"drop_fraction"`
-	OccurredAt   time.Time `json:"occurred_at"`
-}
-
-func NewDispatcher(db subscriptionStore, codec *SecretCodec) *Dispatcher {
 	return &Dispatcher{
 		Store: db,
 		Codec: codec,
@@ -75,6 +62,15 @@ func NewDispatcher(db subscriptionStore, codec *SecretCodec) *Dispatcher {
 		Now:        time.Now,
 		RetryDelay: time.Second,
 	}
+}
+
+type SupplyDropPayload struct {
+	Event        string    `json:"event"`
+	SAC          string    `json:"sac"`
+	Previous     string    `json:"previous"`
+	Current      string    `json:"current"`
+	DropFraction float64   `json:"drop_fraction"`
+	OccurredAt   time.Time `json:"occurred_at"`
 }
 
 func (d *Dispatcher) TOMLChanged(ctx context.Context, issuer, domain, oldHash, newHash string) error {
@@ -95,17 +91,27 @@ func (d *Dispatcher) TOMLChanged(ctx context.Context, issuer, domain, oldHash, n
 		return fmt.Errorf("encode TOML change webhook payload: %w", err)
 	}
 
+	return d.fanOut(ctx, webhooks, payload, "issuer_toml_changed", now)
+}
+
+// fanOut delivers one payload to every endpoint. Each endpoint succeeds or
+// fails on its own: a payload that exhausts its retries goes to that endpoint's
+// dead-letter queue and the others still receive theirs.
+func (d *Dispatcher) fanOut(ctx context.Context, webhooks []store.Webhook, payload []byte, event string, now time.Time) error {
 	var failures []error
 	for _, w := range webhooks {
-		delivered := ""
-		if err := d.deliver(ctx, w, payload); err != nil {
-			delivered = err.Error()
-		if err := d.deliver(ctx, w, payload, "issuer_toml_changed"); err != nil {
-			failures = append(failures, fmt.Errorf("deliver webhook %d: %w", w.ID, err))
+		failure := ""
+		attempts, err := d.deliverWithRetries(ctx, w, payload, event)
+		if err != nil {
+			failure = err.Error()
+			if dlqErr := d.Store.CreateWebhookDLQ(ctx, w.ID, payload, failure, attempts); dlqErr != nil {
+				err = errors.Join(err, fmt.Errorf("store failed delivery in webhook DLQ: %w", dlqErr))
+			}
+			failures = append(failures, fmt.Errorf("deliver webhook %d after %d attempts: %w", w.ID, attempts, err))
 		}
-		// Track the attempt per endpoint even when it failed, so GET
+		// Track the outcome per endpoint even when it failed, so GET
 		// /v1/webhooks shows which destination is broken.
-		if err := d.Store.RecordWebhookDelivery(ctx, w.ID, now, delivered); err != nil {
+		if err := d.Store.RecordWebhookDelivery(ctx, w.ID, now, failure); err != nil {
 			failures = append(failures, fmt.Errorf("record delivery for webhook %d: %w", w.ID, err))
 		}
 	}
@@ -130,25 +136,12 @@ func (d *Dispatcher) SupplyDrop(ctx context.Context, sac, prev, curr string, dro
 		return fmt.Errorf("encode supply drop webhook payload: %w", err)
 	}
 
-	var failures []error
-	for _, w := range webhooks {
-		if err := d.deliver(ctx, w, payload); err != nil {
-			failures = append(failures, fmt.Errorf("deliver webhook %d: %w", w.ID, err))
-		attempts, err := d.deliverWithRetries(ctx, w, payload)
-		if err != nil {
-			dlqErr := d.Store.CreateWebhookDLQ(ctx, w.ID, payload, err.Error(), attempts)
-			if dlqErr != nil {
-				err = errors.Join(err, fmt.Errorf("store failed delivery in webhook DLQ: %w", dlqErr))
-			}
-			failures = append(failures, fmt.Errorf("deliver webhook %d after %d attempts: %w", w.ID, attempts, err))
-		}
-	}
-	return errors.Join(failures...)
+	return d.fanOut(ctx, webhooks, payload, "supply_drop_alert", now)
 }
 
 func (d *Dispatcher) DeliverTest(ctx context.Context, w store.Webhook) (int, error) {
 	now := d.Now().UTC()
-	payload, err := json.Marshal(map[string]interface{}{ 
+	payload, err := json.Marshal(map[string]interface{}{
 		"event":       "test",
 		"webhook_id":  w.ID,
 		"occurred_at": now,
@@ -176,6 +169,8 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, w store.Webhook) (int, err
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4097))
 	return resp.StatusCode, nil
+}
+
 // RetryWebhookDLQ immediately redelivers one stored payload, applying the same
 // bounded retry policy as a fresh event. A successful delivery removes the row.
 func (d *Dispatcher) RetryWebhookDLQ(ctx context.Context, webhookID, deliveryID int64) (bool, error) {
@@ -188,7 +183,7 @@ func (d *Dispatcher) RetryWebhookDLQ(ctx context.Context, webhookID, deliveryID 
 		return false, err
 	}
 
-	attempts, deliveryErr := d.deliverWithRetries(ctx, w, item.Payload)
+	attempts, deliveryErr := d.deliverWithRetries(ctx, w, item.Payload, payloadEvent(item.Payload))
 	if deliveryErr != nil {
 		updated, err := d.Store.UpdateWebhookDLQFailure(ctx, webhookID, deliveryID, deliveryErr.Error(), attempts)
 		if err != nil {
@@ -206,9 +201,18 @@ func (d *Dispatcher) RetryWebhookDLQ(ctx context.Context, webhookID, deliveryID 
 	return deleted, nil
 }
 
-func (d *Dispatcher) deliverWithRetries(ctx context.Context, w store.Webhook, payload []byte) (int, error) {
+// payloadEvent reads the event name back out of a stored payload.
+func payloadEvent(payload []byte) string {
+	var body struct {
+		Event string `json:"event"`
+	}
+	_ = json.Unmarshal(payload, &body) // an unreadable payload logs an empty event
+	return body.Event
+}
+
+func (d *Dispatcher) deliverWithRetries(ctx context.Context, w store.Webhook, payload []byte, event string) (int, error) {
 	for attempt := 1; ; attempt++ {
-		err := d.deliver(ctx, w, payload)
+		err := d.deliver(ctx, w, payload, event)
 		if err == nil {
 			return attempt, nil
 		}
@@ -234,7 +238,6 @@ func (d *Dispatcher) deliverWithRetries(ctx context.Context, w store.Webhook, pa
 	}
 }
 
-func (d *Dispatcher) deliver(ctx context.Context, w store.Webhook, payload []byte) error {
 func (d *Dispatcher) deliver(ctx context.Context, w store.Webhook, payload []byte, event string) error {
 	secret, err := d.Codec.Decrypt(w.SecretCiphertext)
 	if err != nil {
@@ -272,20 +275,20 @@ func (d *Dispatcher) deliver(ctx context.Context, w store.Webhook, payload []byt
 	// Latency covers the whole exchange, including reading the response body,
 	// so it reflects how long the upstream endpoint really took.
 	latency := time.Since(started).Milliseconds()
-	if recorder, ok := d.Store.(deliveryRecorder); ok {
-		record := store.WebhookDelivery{
-			WebhookID:         w.ID,
-			Event:             event,
-			StatusCode:        statusCode,
-			DeliveryLatencyMS: latency,
-			AttemptedAt:       attemptedAt,
-		}
-		if deliveryErr != nil {
-			record.Error = deliveryErr.Error()
-		}
-		if err := recorder.RecordWebhookDelivery(ctx, record); err != nil {
-			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("record webhook delivery: %w", err))
-		}
+	attempt := store.WebhookDelivery{
+		WebhookID:         w.ID,
+		Event:             event,
+		StatusCode:        statusCode,
+		DeliveryLatencyMS: latency,
+		AttemptedAt:       attemptedAt,
+	}
+	if deliveryErr != nil {
+		attempt.Error = deliveryErr.Error()
+	}
+	if err := d.Store.RecordWebhookAttempt(ctx, attempt); err != nil {
+		// The endpoint's answer stands whether or not it could be logged:
+		// treating a delivered payload as failed would send it again.
+		slog.Error("record webhook attempt", "webhook_id", w.ID, "err", err)
 	}
 	return deliveryErr
 }

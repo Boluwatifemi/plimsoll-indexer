@@ -1,22 +1,28 @@
 package api
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
@@ -45,62 +51,58 @@ func contractAddress(t *testing.T, tag byte) string {
 func unlistedSAC(t *testing.T) string { return contractAddress(t, 0x01) }
 
 type fake struct {
-	assets           []coverage.Asset
-	supply           map[string]*coverage.Supply
-	reports          map[string]map[uint32]coverage.Report
-	bodies           map[string][]byte
-	batchSupplyCalls int
-	batchReportCalls int
-	exportPages      [][]store.ReportExportRow
-	exportCalls      int
-	exportFrom       *time.Time
-	exportTo         *time.Time
-	exportCursors    []*store.ReportExportCursor
-	progress         map[string]store.Progress
-	attestation      map[string]store.Attestation
-	created          []coverage.Webhook
-	deleted          []int64
-	assets  []coverage.Asset
-	supply  map[string]*coverage.Supply
-	reports map[string]map[uint32]coverage.Report
-	bodies  map[string][]byte
-	// stored is what EventsSince replays, as if it had been ingested.
-	stored []any
-	assets             []coverage.Asset
-	supply             map[string]*coverage.Supply
-	reports            map[string]map[uint32]coverage.Report
-	bodies             map[string][]byte
-	getAssetCalls      int
-	supplyHistoryCalls int
-	reportHistoryCalls int
-	assets     []coverage.Asset
-	supply     map[string]*coverage.Supply
-	reports    map[string]map[uint32]coverage.Report
-	bodies     map[string][]byte
-	batchCalls int
-	assets       []coverage.Asset
-	supply       map[string]*coverage.Supply
-	reports      map[string]map[uint32]coverage.Report
-	supplySeries map[string][]coverage.Supply
-	reportSeries map[string][]coverage.Report
-	bodies       map[string][]byte
-
-	stats      store.Stats
-	statsCalls int
 	assets        []coverage.Asset
 	supply        map[string]*coverage.Supply
 	reports       map[string]map[uint32]coverage.Report
+	supplySeries  map[string][]coverage.Supply
+	reportSeries  map[string][]coverage.Report
 	bodies        map[string][]byte
+	progress      map[string]store.Progress
+	attestation   map[string]store.Attestation
+	disputes      map[string][]coverage.Dispute
 	vaults        map[string]coverage.Vault
 	tomlSnapshots map[string]coverage.IssuerTomlSnapshot
-	audit   []store.AuditEvent
-	reporterList     []coverage.Reporter
+	audit         []store.AuditEvent
+	stakes        map[string][]coverage.ReporterStake
+	stats         store.Stats
+	// reporterList replaces the default reporter when set.
+	reporterList []coverage.Reporter
+	// stored is what EventsSince replays, as if it had been ingested.
+	stored []any
+
+	created []coverage.Webhook
+	deleted []int64
+
+	exportPages   [][]store.ReportExportRow
+	exportCalls   int
+	exportFrom    *time.Time
+	exportTo      *time.Time
+	exportCursors []*store.ReportExportCursor
+
+	getAssetCalls      int
+	supplyHistoryCalls int
+	reportHistoryCalls int
+	batchSupplyCalls   int
+	batchReportCalls   int
+	batchCalls         int
+	statsCalls         int
 }
 
+func (f *fake) AssetReporterStakes(_ context.Context, s string, minTier uint32) ([]coverage.ReporterStake, error) {
+	var out []coverage.ReporterStake
+	for _, r := range f.stakes[s] {
+		if r.Tier >= minTier {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
 func (f *fake) Ping(context.Context) error { return nil }
+
 func (f *fake) ListAssets(context.Context) ([]coverage.Asset, error) {
 	return f.assets, nil
 }
+
 func (f *fake) SearchAssets(_ context.Context, q string) ([]coverage.Asset, error) {
 	var out []coverage.Asset
 	qLower := strings.ToLower(q)
@@ -115,6 +117,7 @@ func (f *fake) SearchAssets(_ context.Context, q string) ([]coverage.Asset, erro
 	}
 	return out, nil
 }
+
 func (f *fake) GetAsset(_ context.Context, s string) (coverage.Asset, error) {
 	f.getAssetCalls++
 	for _, a := range f.assets {
@@ -124,6 +127,7 @@ func (f *fake) GetAsset(_ context.Context, s string) (coverage.Asset, error) {
 	}
 	return coverage.Asset{}, store.ErrNotFound
 }
+
 func (f *fake) LatestSupplies(_ context.Context, sacs []string) (map[string]*coverage.Supply, error) {
 	f.batchSupplyCalls++
 	out := make(map[string]*coverage.Supply)
@@ -133,6 +137,8 @@ func (f *fake) LatestSupplies(_ context.Context, sacs []string) (map[string]*cov
 		}
 	}
 	return out, nil
+}
+
 func (f *fake) BatchCoverage(_ context.Context, sacs []string) (map[string]store.CoverageData, error) {
 	f.batchCalls++
 	out := make(map[string]store.CoverageData, len(sacs))
@@ -141,9 +147,11 @@ func (f *fake) BatchCoverage(_ context.Context, sacs []string) (map[string]store
 	}
 	return out, nil
 }
-func (f *fake) LatestSupply(_ context.Context, s string) (*coverage.Supply, error) {
-	return f.supply[s], nil
+
+func (f *fake) LatestSupply(_ context.Context, sac string) (*coverage.Supply, error) {
+	return f.supply[sac], nil
 }
+
 func (f *fake) SupplyHistory(_ context.Context, s string, _ int) ([]coverage.Supply, error) {
 	f.supplyHistoryCalls++
 	if sp := f.supply[s]; sp != nil {
@@ -151,6 +159,7 @@ func (f *fake) SupplyHistory(_ context.Context, s string, _ int) ([]coverage.Sup
 	}
 	return nil, nil
 }
+
 func (f *fake) LatestReportsBySAC(_ context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
 	f.batchReportCalls++
 	out := make(map[string]map[uint32]coverage.Report)
@@ -158,13 +167,16 @@ func (f *fake) LatestReportsBySAC(_ context.Context, sacs []string) (map[string]
 		if r := f.reports[s]; r != nil {
 			out[s] = r
 		}
-func (f *fake) SupplyHistoryCount(context.Context, string) (int64, error) { return 12, nil }
-func (f *fake) LatestReports(_ context.Context, s string) (map[uint32]coverage.Report, error) {
-	if r := f.reports[s]; r != nil {
-		return r, nil
 	}
-	return map[uint32]coverage.Report{}, nil
+	return out, nil
 }
+
+func (f *fake) SupplyHistoryCount(context.Context, string) (int64, error) { return 12, nil }
+
+func (f *fake) LatestReports(_ context.Context, sac string) (map[uint32]coverage.Report, error) {
+	return f.reports[sac], nil
+}
+
 func (f *fake) ReportHistory(_ context.Context, s string, _ int) ([]coverage.Report, error) {
 	f.reportHistoryCalls++
 	var out []coverage.Report
@@ -173,15 +185,7 @@ func (f *fake) ReportHistory(_ context.Context, s string, _ int) ([]coverage.Rep
 	}
 	return out, nil
 }
-func (f *fake) LatestReports(_ context.Context, s string) (map[uint32]coverage.Report, error) {
-	out := make(map[uint32]coverage.Report)
-	for _, rep := range f.reports[s] {
-		if cur, ok := out[rep.Tier]; !ok || rep.AsOf.After(cur.AsOf) {
-			out[rep.Tier] = rep.Report
-		}
-	}
-	return out, nil
-}
+
 func (f *fake) ReportExportPage(_ context.Context, _ string, from, to *time.Time, after *store.ReportExportCursor, _ int) ([]store.ReportExportRow, error) {
 	if f.exportCalls == 0 {
 		f.exportFrom, f.exportTo = from, to
@@ -194,28 +198,38 @@ func (f *fake) ReportExportPage(_ context.Context, _ string, from, to *time.Time
 	}
 	return f.exportPages[pageIndex], nil
 }
-func (f *fake) LatestSupply(_ context.Context, sac string) (*coverage.Supply, error) {
-	return f.supply[sac], nil
-}
-
-func (f *fake) LatestReports(_ context.Context, sac string) (map[uint32]coverage.Report, error) {
-	return f.reports[sac], nil
-}
 
 func (f *fake) SeriesSupply(_ context.Context, s string, _, _ time.Time) ([]coverage.Supply, error) {
 	return f.supplySeries[s], nil
 }
+
 func (f *fake) SeriesReports(_ context.Context, s string, _, _ time.Time) ([]coverage.Report, error) {
 	return f.reportSeries[s], nil
 }
+
 func (f *fake) ReportHistoryCount(context.Context, string) (int64, error) { return 34, nil }
-func (f *fake) Reporters(context.Context) ([]coverage.Reporter, error) {
-	websiteURI, contactHash := "https://acme.example", "sha256:contact"
-	return []coverage.Reporter{{
-		Address: "GAUD", Role: coverage.RoleAuditor, Name: "Acme", DisplayName: "Acme Inc.",
-		WebsiteURI: &websiteURI, ContactHash: &contactHash,
-	}}, nil
+
+func (f *fake) Reporters(_ context.Context, includeDeleted bool) ([]coverage.Reporter, error) {
+	list := f.reporterList
+	if list == nil {
+		websiteURI, contactHash := "https://acme.example", "sha256:contact"
+		list = []coverage.Reporter{{
+			Address: "GAUD", Role: coverage.RoleAuditor, Name: "Acme", DisplayName: "Acme Inc.",
+			WebsiteURI: &websiteURI, ContactHash: &contactHash, Active: true,
+		}, {
+			Address: "GONE", Role: coverage.RoleAuditor, Name: "Gone", DisplayName: "Gone",
+			DeletedAt: &now,
+		}}
+	}
+	var out []coverage.Reporter
+	for _, r := range list {
+		if r.Active || includeDeleted {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
+
 func (f *fake) Disputes(_ context.Context, s, status string, _, offset int) ([]coverage.Dispute, error) {
 	var filtered []coverage.Dispute
 	for _, d := range f.disputes[s] {
@@ -228,10 +242,6 @@ func (f *fake) Disputes(_ context.Context, s, status string, _, offset int) ([]c
 		return nil, nil
 	}
 	return filtered[offset:], nil
-	if f.reporterList != nil {
-		return f.reporterList, nil
-	}
-	return []coverage.Reporter{{Address: "GAUD", Role: coverage.RoleAuditor, Name: "Acme"}}, nil
 }
 
 func TestReporterListFiltersSortsAndPages(t *testing.T) {
@@ -249,9 +259,9 @@ func TestReporterListFiltersSortsAndPages(t *testing.T) {
 	srv := serverFor(f)
 	defer srv.Close()
 
-	all := get(t, srv, "/v1/reporters", 200)["reporters"].([]any)
+	all := get(t, srv, "/v1/reporters?include_deleted=true", 200)["reporters"].([]any)
 	if len(all) != 3 {
-		t.Fatalf("default list has %d reporters, want all 3", len(all))
+		t.Fatalf("full list has %d reporters, want all 3", len(all))
 	}
 	if all[0].(map[string]any)["name"] != "Auditor" || all[2].(map[string]any)["name"] != "Transcriber" {
 		t.Fatalf("default order = %+v, want name ascending", all)
@@ -289,7 +299,7 @@ func TestReporterListFiltersSortsAndPages(t *testing.T) {
 		t.Fatalf("expiry sort = %+v, want the dated reporter first and nulls last", byExpiry)
 	}
 
-	page := get(t, srv, "/v1/reporters?limit=1&offset=1", 200)
+	page := get(t, srv, "/v1/reporters?include_deleted=true&limit=1&offset=1", 200)
 	if page["reporters"].([]any)[0].(map[string]any)["name"] != "Poster" || page["next_offset"].(float64) != 2 {
 		t.Fatalf("second page = %+v, want Poster and next_offset 2", page)
 	}
@@ -306,18 +316,31 @@ func TestReporterListFiltersSortsAndPages(t *testing.T) {
 		}
 	}
 }
+
 func (f *fake) Breakdown(_ context.Context, h string) ([]byte, error) {
 	if b, ok := f.bodies[h]; ok {
 		return b, nil
 	}
 	return nil, store.ErrNotFound
 }
+
 func (f *fake) Progress(_ context.Context, name string) (store.Progress, error) {
 	if p, ok := f.progress[name]; ok {
 		return p, nil
+	}
+	return store.Progress{
+		Cursor:        "c",
+		ScannedLedger: 42,
+		EventLedger:   40,
+		EventAt:       now.Add(-90 * time.Second),
+	}, nil
+}
+
 func (f *fake) Stats(context.Context, time.Time) (store.Stats, error) {
 	f.statsCalls++
 	return f.stats, nil
+}
+
 func (f *fake) AuditHistory(_ context.Context, sac string, after *store.AuditCursor, limit int) ([]store.AuditEvent, error) {
 	var out []store.AuditEvent
 	for _, event := range f.audit {
@@ -331,20 +354,14 @@ func (f *fake) AuditHistory(_ context.Context, sac string, after *store.AuditCur
 	}
 	return out, nil
 }
-func (f *fake) Progress(context.Context, string) (store.Progress, error) {
-	return store.Progress{
-		Cursor:        "c",
-		ScannedLedger: 42,
-		EventLedger:   40,
-		EventAt:       now.Add(-90 * time.Second),
-	}, nil
-}
+
 func (f *fake) GetVault(_ context.Context, s string) (coverage.Vault, error) {
 	if v, ok := f.vaults[s]; ok {
 		return v, nil
 	}
 	return coverage.Vault{}, store.ErrNotFound
 }
+
 func (f *fake) LatestIssuerToml(_ context.Context, issuer string) (coverage.IssuerTomlSnapshot, error) {
 	if snap, ok := f.tomlSnapshots[issuer]; ok {
 		return snap, nil
@@ -354,21 +371,30 @@ func (f *fake) LatestIssuerToml(_ context.Context, issuer string) (coverage.Issu
 
 type webhookManagerFake struct {
 	webhooks        []store.Webhook
+	deliveries      []store.WebhookDelivery
 	dlq             []store.WebhookDLQ
 	retryFound      bool
 	retryErr        error
 	retryWebhookID  int64
 	retryDeliveryID int64
-	webhooks   []store.Webhook
-	deliveries []store.WebhookDelivery
 }
 
-func (f *webhookManagerFake) CreateWebhook(_ context.Context, url, hash string, ciphertext []byte) (store.Webhook, error) {
+func (f *webhookManagerFake) CreateWebhook(_ context.Context, url, hash string, ciphertext []byte, ownerKeyHash string) (store.Webhook, error) {
+	owned := 0
+	for _, item := range f.webhooks {
+		if item.OwnerKeyHash == ownerKeyHash {
+			owned++
+		}
+	}
+	if owned >= store.MaxWebhooksPerKey {
+		return store.Webhook{}, store.ErrWebhookLimit
+	}
 	item := store.Webhook{
 		ID: int64(len(f.webhooks) + 1), URL: url, SecretHash: hash,
-		SecretCiphertext: ciphertext, CreatedAt: now,
+		SecretCiphertext: ciphertext, OwnerKeyHash: ownerKeyHash, CreatedAt: now,
 	}
-	return store.Progress{}, nil
+	f.webhooks = append(f.webhooks, item)
+	return item, nil
 }
 
 func (f *fake) CreateCoverageWebhook(_ context.Context, w coverage.Webhook) (coverage.Webhook, error) {
@@ -377,57 +403,26 @@ func (f *fake) CreateCoverageWebhook(_ context.Context, w coverage.Webhook) (cov
 	f.created = append(f.created, w)
 	return w, nil
 }
+
 func (f *fake) DeleteCoverageWebhook(_ context.Context, id int64) error {
 	for _, w := range f.created {
 		if w.ID == id {
 			f.deleted = append(f.deleted, id)
 			return nil
-
-func (f *webhookManagerFake) GetWebhook(_ context.Context, id int64) (store.Webhook, bool, error) {
-	for _, item := range f.webhooks {
-		if item.ID == id {
-			return item, true, nil
-		}
-	}
-	return store.Webhook{}, false, nil
-}
-
-func (f *webhookManagerFake) GetWebhook(_ context.Context, id int64) (store.Webhook, bool, error) {
-	for _, item := range f.webhooks {
-		if item.ID == id {
-			return item, true, nil
-		}
-	}
-	return store.Webhook{}, false, nil
-}
-
-func (f *webhookManagerFake) ListWebhookDLQ(_ context.Context, webhookID int64, limit int) ([]store.WebhookDelivery, error) {
-	var out []store.WebhookDelivery
-	for _, item := range f.deliveries {
-		if item.WebhookID == webhookID && item.Error != "" && len(out) < limit {
-			out = append(out, item)
-		}
-	}
-	return out, nil
-}
-
-func (f *webhookManagerFake) DeleteWebhook(_ context.Context, id int64) (bool, error) {
-	for i, item := range f.webhooks {
-		if item.ID == id {
-			f.webhooks = append(f.webhooks[:i], f.webhooks[i+1:]...)
-			return true, nil
 		}
 	}
 	return store.ErrNotFound
 }
-func (f *fake) Attestation(_ context.Context, s string) (store.Attestation, error) {
-	if a, ok := f.attestation[s]; ok {
-		return a, nil
+
+func (f *webhookManagerFake) GetWebhook(_ context.Context, id int64) (store.Webhook, bool, error) {
+	for _, item := range f.webhooks {
+		if item.ID == id {
+			return item, true, nil
+		}
 	}
-	return store.Attestation{}, store.ErrNotFound
+	return store.Webhook{}, false, nil
 }
 
-func TestHealthAggregatesContractStreamProgress(t *testing.T) {
 func (f *webhookManagerFake) ListWebhookDLQ(_ context.Context, id int64, limit int) ([]store.WebhookDLQ, error) {
 	var out []store.WebhookDLQ
 	for _, item := range f.dlq {
@@ -438,16 +433,37 @@ func (f *webhookManagerFake) ListWebhookDLQ(_ context.Context, id int64, limit i
 	return out, nil
 }
 
-func (f *webhookManagerFake) RetryWebhookDLQ(_ context.Context, webhookID, deliveryID int64) (bool, error) {
-	f.retryWebhookID, f.retryDeliveryID = webhookID, deliveryID
-	return f.retryFound, f.retryErr
+func (f *webhookManagerFake) ListFailedWebhookAttempts(_ context.Context, webhookID int64, limit int) ([]store.WebhookDelivery, error) {
+	var out []store.WebhookDelivery
+	for _, item := range f.deliveries {
+		if item.WebhookID == webhookID && item.Error != "" && len(out) < limit {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
-func server() *httptest.Server {
-	return serverWithWebhooks(nil, nil, "")
+func (f *webhookManagerFake) DeleteWebhook(_ context.Context, id int64, ownerKeyHash string, allowLegacyAdmin bool) error {
+	for i, item := range f.webhooks {
+		if item.ID == id {
+			if item.OwnerKeyHash != ownerKeyHash && !(item.OwnerKeyHash == "" && allowLegacyAdmin) {
+				return store.ErrForbidden
+			}
+			f.webhooks = append(f.webhooks[:i], f.webhooks[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
 }
 
-func serverWithWebhooks(manager WebhookManager, codec *webhook.SecretCodec, token string) *httptest.Server {
+func (f *fake) Attestation(_ context.Context, s string) (store.Attestation, error) {
+	if a, ok := f.attestation[s]; ok {
+		return a, nil
+	}
+	return store.Attestation{}, store.ErrNotFound
+}
+
+func TestHealthAggregatesContractStreamProgress(t *testing.T) {
 	f := &fake{
 		progress: map[string]store.Progress{
 			store.LegacyIngestCursorName: {
@@ -489,6 +505,20 @@ func serverWithWebhooks(manager WebhookManager, codec *webhook.SecretCodec, toke
 	}
 }
 
+func (f *webhookManagerFake) RetryWebhookDLQ(_ context.Context, webhookID, deliveryID int64) (bool, error) {
+	f.retryWebhookID, f.retryDeliveryID = webhookID, deliveryID
+	return f.retryFound, f.retryErr
+}
+
+func server() *httptest.Server {
+	return serverWithWebhooks(nil, nil, "")
+}
+
+func serverWithWebhooks(manager WebhookManager, codec *webhook.SecretCodec, token string) *httptest.Server {
+	f := newFake()
+	return serverWithFake(f, manager, codec, token)
+}
+
 func (f *fake) EventsSince(_ context.Context, after string, limit int) ([]any, error) {
 	var out []any
 	for _, ev := range f.stored {
@@ -504,10 +534,8 @@ func (f *fake) EventsSince(_ context.Context, after string, limit int) ([]any, e
 	return out, nil
 }
 
-// newFake builds the fixture the handlers are tested against: one listed asset
-// with one supply snapshot and one report.
 func newFake() *fake {
-	return &fake{
+	f := &fake{
 		assets: []coverage.Asset{{SAC: sac, Code: "PUSD", Issuer: "GISS"}},
 		supply: map[string]*coverage.Supply{
 			sac: {Amount: big.NewInt(1_000_0000000), Ledger: 100, PostedAt: now.Add(-time.Hour)},
@@ -533,29 +561,19 @@ func newFake() *fake {
 			},
 		},
 		bodies: map[string][]byte{breakdownHash: []byte(`{"total":"1"}`)},
+		progress: map[string]store.Progress{
+			store.LegacyIngestCursorName: {
+				ScannedLedger: 42,
+				EventLedger:   40,
+				EventAt:       now.Add(-90 * time.Second),
+			},
+		},
+		attestation: map[string]store.Attestation{
+			sac: {Hash: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+				FirstSeenAt: now.Add(-48 * time.Hour), ChangedAt: &now},
+		},
 	}
-}
-
-type webhookManagerFake struct {
-	webhooks []store.Webhook
-}
-
-func (f *webhookManagerFake) CreateWebhook(_ context.Context, url, hash string, ciphertext []byte, ownerKeyHash string) (store.Webhook, error) {
-	owned := 0
-	for _, item := range f.webhooks {
-		if item.OwnerKeyHash == ownerKeyHash {
-			owned++
-		}
-	}
-	if owned >= store.MaxWebhooksPerKey {
-		return store.Webhook{}, store.ErrWebhookLimit
-	}
-	item := store.Webhook{
-		ID: int64(len(f.webhooks) + 1), URL: url, SecretHash: hash,
-		SecretCiphertext: ciphertext, OwnerKeyHash: ownerKeyHash, CreatedAt: now,
-	}
-	f.webhooks = append(f.webhooks, item)
-	return item, nil
+	return f
 }
 
 func (f *webhookManagerFake) ListWebhooks(context.Context) ([]store.Webhook, error) {
@@ -570,66 +588,6 @@ func (f *webhookManagerFake) ListWebhooksForKey(_ context.Context, ownerKeyHash 
 		}
 	}
 	return out, nil
-}
-
-func (f *webhookManagerFake) DeleteWebhook(_ context.Context, id int64, ownerKeyHash string, allowLegacyAdmin bool) error {
-	for i, item := range f.webhooks {
-		if item.ID == id {
-			if item.OwnerKeyHash != ownerKeyHash && !(item.OwnerKeyHash == "" && allowLegacyAdmin) {
-				return store.ErrForbidden
-			}
-			f.webhooks = append(f.webhooks[:i], f.webhooks[i+1:]...)
-			return nil
-		}
-	}
-	return store.ErrNotFound
-}
-
-func server() *httptest.Server {
-	return serverWithWebhooks(nil, nil, "")
-}
-
-func newFake() *fake {
-	f := &fake{
-		assets: []coverage.Asset{{SAC: sac, Code: "PUSD", Issuer: "GISS"}},
-		supply: map[string][]coverage.Supply{
-			sac: {
-				{Amount: big.NewInt(1_000_0000000), Ledger: 100, PostedAt: supplyNow},
-				{Amount: big.NewInt(9_00000000), Ledger: 90, PostedAt: supplyNow.Add(-time.Hour)},
-				{Amount: big.NewInt(8_00000000), Ledger: 80, PostedAt: supplyNow.Add(-2 * time.Hour)},
-				{Amount: big.NewInt(7_00000000), Ledger: 70, PostedAt: supplyNow.Add(-3 * time.Hour)},
-			},
-		},
-		reports: map[string][]fakeReport{
-			sac: {
-				{Report: coverage.Report{Tier: coverage.TierIssuerSigned, Amount: big.NewInt(1_020_0000000),
-					AsOf: now.Add(-2 * time.Hour), PostedAt: now.Add(-2 * time.Hour), Reporter: "GISS", DocURI: "https://x"},
-					PostedLedger: 50},
-				{Report: coverage.Report{Tier: coverage.TierIssuerSigned, Amount: big.NewInt(1_010_0000000),
-					AsOf: now.Add(-4 * time.Hour), PostedAt: now.Add(-4 * time.Hour), Reporter: "GISS", DocURI: "https://x"},
-					PostedLedger: 40},
-				{Report: coverage.Report{Tier: coverage.TierTranscribed, Amount: big.NewInt(1_005_0000000),
-					AsOf: now.Add(-6 * time.Hour), PostedAt: now.Add(-6 * time.Hour), Reporter: "GISS", DocURI: "https://x"},
-					PostedLedger: 30},
-			},
-		},
-		bodies: map[string][]byte{breakdownHash: []byte(`{"total":"1"}`)},
-		progress: map[string]store.Progress{
-			store.LegacyIngestCursorName: {
-				ScannedLedger: 42,
-				EventLedger:   40,
-				EventAt:       now.Add(-90 * time.Second),
-			},
-		},
-		attestation: map[string]store.Attestation{
-			sac: {
-				Hash:        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-				FirstSeenAt: now.Add(-48 * time.Hour),
-				ChangedAt:   &now,
-			},
-		},
-	}
-	return f
 }
 
 // coverageServer enables the coverage alert administration endpoints, which
@@ -647,11 +605,6 @@ func coverageServer(token string) *httptest.Server {
 	return httptest.NewServer(s.Handler())
 }
 
-func serverWithWebhooks(manager WebhookManager, codec *webhook.SecretCodec, token string) *httptest.Server {
-	f := newFake()
-	return serverWithFake(f, manager, codec, token)
-}
-
 func serverWithFake(f Reader, manager WebhookManager, codec *webhook.SecretCodec, token string) *httptest.Server {
 	retryer, _ := manager.(WebhookRetryer)
 	s := &Server{
@@ -665,6 +618,7 @@ func serverWithFake(f Reader, manager WebhookManager, codec *webhook.SecretCodec
 		Log:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now:               func() time.Time { return now },
 		Changelog:         testChangelog,
+		Build:             buildinfo.Info{Version: "v1.2.3", Commit: "abc123", Go: "go1.27"},
 	}
 	return httptest.NewServer(s.Handler())
 }
@@ -682,18 +636,10 @@ func serverFor(f *fake) *httptest.Server {
 	return httptest.NewServer(s.Handler())
 }
 
-func (m mockAPIStore) GetAssetReporters(ctx context.Context, sac string) ([]store.Reporter, error) {
-	return m.reporters, nil
-}
-
 func TestGetAssetCoverage(t *testing.T) {
 	srv := server()
 	defer srv.Close()
 	body := get(t, srv, "/v1/assets/"+sac, 200)
-	for _, field := range []string{"toml_checked_at", "toml_error"} {
-		value, ok := body[field]
-		if !ok || value != nil {
-			t.Errorf("%s = %v (present: %t), want null", field, value, ok)
 	// The issuer's attestation document is merged into the stored SEP-1 object.
 	toml, ok := body["toml"].(map[string]any)
 	if !ok {
@@ -705,17 +651,13 @@ func TestGetAssetCoverage(t *testing.T) {
 	if got := toml["attestation_changed_at"]; got != now.UTC().Format(time.RFC3339) {
 		t.Errorf("attestation_changed_at = %v, want %s", got, now.UTC().Format(time.RFC3339))
 	}
+	if got, want := toml["attestation_first_seen_at"], now.Add(-48*time.Hour).Format(time.RFC3339); got != want {
+		t.Errorf("attestation_first_seen_at = %v, want %s", got, want)
+	}
 	for _, field := range []string{"toml_checked_at", "toml_error"} {
 		if value, present := body[field]; !present || value != nil {
 			t.Errorf("%s = %v (present: %t), want null", field, value, present)
 		}
-	}
-	// The issuer's attestation document is folded into the stored SEP-1 object.
-	toml := body["toml"].(map[string]any)
-	if toml["attestation_hash"] != "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" ||
-		toml["attestation_first_seen_at"] != now.Add(-48*time.Hour).Format(time.RFC3339) ||
-		toml["attestation_changed_at"] != now.Format(time.RFC3339) {
-		t.Errorf("toml attestation = %+v", toml)
 	}
 	report := body["reports"].(map[string]any)["issuer_signed"].(map[string]any)
 	if value, ok := report["doc_check"]; !ok || value != nil {
@@ -731,12 +673,7 @@ func TestGetAssetCoverage(t *testing.T) {
 	if body["supply"].(map[string]any)["amount"] != "10000000000" {
 		t.Errorf("supply %+v", body["supply"])
 	}
-	return store.Webhook{}, store.ErrNotFound
 }
-func (m mockAPIStore) StreamAuditTrail(ctx context.Context, fn func(store.AuditRecord) error) error {
-	for _, r := range m.audit {
-		if err := fn(r); err != nil {
-			return err
 
 func TestHeadAsset(t *testing.T) {
 	srv := server()
@@ -774,10 +711,7 @@ func TestHeadAsset(t *testing.T) {
 			t.Errorf("HEAD %q returned body %q", test.sac, body)
 		}
 	}
-	return nil
 }
-func (m mockAPIStore) StreamCSVExports(ctx context.Context, fn func(store.ExportRecord) error) error {
-	return nil
 
 func TestBatchCoverage(t *testing.T) {
 	unlisted := unlistedSAC(t)
@@ -922,29 +856,6 @@ func TestListAndMisc(t *testing.T) {
 	if h["last_event_age_seconds"].(float64) != 90 {
 		t.Errorf("last_event_age_seconds = %v", h["last_event_age_seconds"])
 	}
-	s := &Server{Store: mockAPIStore{reporters: rep}}
-	r := chi.NewRouter()
-	r.Get("/v1/assets/{sac}/reporters", s.ListAssetReporters)
-
-	req := httptest.NewRequest(http.MethodGet, "/v1/assets/SAC1/reporters", nil)
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		Fatalf := t.Fatalf
-		Fatalf("status = %d", rec.Code)
-	}
-}
-
-func TestStreamAuditNDJSON(t *testing.T) {
-	s := &Server{Store: mockAPIStore{audit: []store.AuditRecord{{ID: 1, Action: "test", Timestamp: "now"}}}}
-	r := chi.NewRouter()
-	r.Get("/v1/audit", s.StreamAudit)
-
-	req := httptest.NewRequest(http.MethodGet, "/v1/audit", nil)
-	req.Header.Set("Accept", "application/x-ndjson")
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, req)
 
 	get(t, srv, "/v1/assets?limit=0", 400)
 	get(t, srv, "/v1/assets?limit=201", 400)
@@ -1003,8 +914,8 @@ func TestMalformedHistorySACDoesNotQueryStore(t *testing.T) {
 		"/v1/assets/" + strings.Repeat("a", 63) + "/reports",
 	} {
 		body := get(t, srv, path, 400)
-		if body["error"] != "sac must be a 32-byte contract strkey" {
-			t.Errorf("%s: unexpected error: %v", path, body["error"])
+		if body["code"] != "invalid_sac" {
+			t.Errorf("%s: unexpected error: %v", path, body)
 		}
 	}
 	if f.getAssetCalls != 0 || f.supplyHistoryCalls != 0 || f.reportHistoryCalls != 0 {
@@ -1143,100 +1054,25 @@ func TestReportExportStreamsPagesAndAppliesDateFilters(t *testing.T) {
 	}
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/csv") {
 		t.Fatalf("Content-Type = %q", got)
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/csv") {
-		t.Errorf("content-type = %q, want text/csv", ct)
-	}
-	if got := resp.Header.Get("Content-Disposition"); got != `attachment; filename="reports-`+sac+`.csv"` {
-		t.Errorf("Content-Disposition = %q", got)
 	}
 	records, err := csv.NewReader(resp.Body).ReadAll()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One header and every row of both pages.
 	if len(records) != 502 || strings.Join(records[0], ",") != "ledger,timestamp,reporter,bps,tier,doc_uri" {
 		t.Fatalf("CSV has %d records and header %v", len(records), records[0])
+	}
+	if got := strings.Join(records[1], ","); got != "100,2026-10-05T10:00:00Z,GREPORTER,10200,issuer_signed,https://example.test/report" {
+		t.Fatalf("first report record = %q", got)
 	}
 	if f.exportCalls != 2 || f.exportCursors[1] == nil ||
 		f.exportCursors[1].Ledger != 599 || f.exportCursors[1].EventID != "event-599" {
 		t.Fatalf("page calls/cursor = %d / %+v", f.exportCalls, f.exportCursors)
 	}
-	// to is exclusive, so to=2026-10-05 asks for everything before 2026-10-06.
 	if f.exportFrom == nil || !f.exportFrom.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) ||
 		f.exportTo == nil || !f.exportTo.Equal(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("date bounds = %v / %v", f.exportFrom, f.exportTo)
-	if len(records) != 502 {
-		t.Fatalf("records = %d, want 501 exported rows plus the header", len(records))
 	}
-	if got := strings.Join(records[0], ","); got != "ledger,timestamp,reporter,bps,tier,doc_uri" {
-		t.Errorf("header = %q", got)
-	}
-	if got := strings.Join(records[1], ","); got != "100,2026-10-05T10:00:00Z,GREPORTER,10200,issuer_signed,https://example.test/report" {
-		t.Errorf("first report record = %q", got)
-	}
-	if f.exportFrom == nil || !f.exportFrom.Equal(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("from = %v, want 2026-10-01", f.exportFrom)
-	}
-	if f.exportTo == nil || !f.exportTo.Equal(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("to = %v, want the day after 2026-10-05", f.exportTo)
-	}
-	if f.exportCalls != 2 || len(f.exportCursors) != 2 || f.exportCursors[1] == nil {
-		t.Errorf("pages = %d, cursors = %+v, want two pages with a cursor between them",
-			f.exportCalls, f.exportCursors)
-	}
-}
-
-// adminRequest sends a webhook-administration request and returns the status
-// and decoded body (nil for 204).
-func adminRequest(t *testing.T, srv *httptest.Server, method, path, token, body string) (int, map[string]any) {
-	t.Helper()
-	var r io.Reader
-	if body != "" {
-		r = strings.NewReader(body)
-	}
-	req, err := http.NewRequest(method, srv.URL+path, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNoContent {
-		return resp.StatusCode, nil
-	}
-	var out map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
-	status := resp.StatusCode
-	if status == http.StatusNoContent {
-		return status, nil
-	}
-	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatalf("decode %s %s: %v", method, path, err)
-	}
-	return status, out
-}
-
-func makeExportRows(n int) []store.ReportExportRow {
-	rows := make([]store.ReportExportRow, n)
-	bps := uint32(10_200)
-	for i := range rows {
-		rows[i] = store.ReportExportRow{
-			Ledger: uint32(100 + i), Timestamp: now.Add(-2 * time.Hour),
-			Reporter: "GREPORTER", Bps: &bps,
-			Tier: coverage.TierIssuerSigned, DocURI: "https://example.test/report",
-			Cursor: store.ReportExportCursor{Ledger: int64(100 + i), EventID: "event"},
-		}
-	}
-	return rows
 }
 
 // adminRequest sends a webhook-administration request and returns the status
@@ -1266,6 +1102,20 @@ func adminRequest(t *testing.T, srv *httptest.Server, method, path, token, body 
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
+}
+
+func makeExportRows(n int) []store.ReportExportRow {
+	rows := make([]store.ReportExportRow, n)
+	bps := uint32(10_200)
+	for i := range rows {
+		rows[i] = store.ReportExportRow{
+			Ledger: uint32(100 + i), Timestamp: now.Add(-2 * time.Hour),
+			Reporter: "GREPORTER", Bps: &bps,
+			Tier: coverage.TierIssuerSigned, DocURI: "https://example.test/report",
+			Cursor: store.ReportExportCursor{Ledger: int64(100 + i), EventID: "event"},
+		}
+	}
+	return rows
 }
 
 func TestWebhookAdminEndpoints(t *testing.T) {
@@ -1410,6 +1260,8 @@ func TestWebhookAdminDisabled(t *testing.T) {
 	if status != http.StatusServiceUnavailable {
 		t.Fatalf("disabled administration: status %d (%v), want 503", status, body)
 	}
+}
+
 func seriesPath(params map[string]string) string {
 	q := url.Values{}
 	for k, v := range params {
@@ -1511,8 +1363,12 @@ func TestCoverageSeriesRejectsBadParameters(t *testing.T) {
 		{"to": "2026-10-05"},
 	} {
 		body := get(t, srv, seriesPath(params), 400)
-		if body["error"] == nil {
+		if body["message"] == nil {
 			t.Errorf("%+v: expected an error message, got %+v", params, body)
+		}
+	}
+}
+
 func TestHistoryTotalCountHeaders(t *testing.T) {
 	srv := server()
 	defer srv.Close()
@@ -1544,6 +1400,9 @@ func TestHistoryTotalCountHeaders(t *testing.T) {
 		} else if len(items) != 1 {
 			t.Errorf("%s: returned %d rows with limit=1, want 1", tc.path, len(items))
 		}
+	}
+}
+
 func TestAuditHistoryPagination(t *testing.T) {
 	f := &fake{
 		assets: []coverage.Asset{{SAC: sac, Code: "PUSD", Issuer: "GISS"}},
@@ -1589,18 +1448,18 @@ func TestAuditHistoryRejectsInvalidCursor(t *testing.T) {
 	}
 }
 
-func TestCORSHeader(t *testing.T) {
+// X-Total-Count is not a safelisted response header, so a browser client can
+// only read it when CORS exposes it.
+func TestCORSExposesTotalCount(t *testing.T) {
 	srv := server()
 	defer srv.Close()
-	req, _ := http.NewRequest(http.MethodOptions, srv.URL+"/v1/assets", nil)
-	req.Header.Set("Origin", "https://plimsoll.example")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	status, header := corsRequest(t, srv, http.MethodGet, "/v1/assets/"+sac+"/supply", "https://plimsoll.example")
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	return resp.StatusCode, resp.Header
+	if got := header.Get("Access-Control-Expose-Headers"); got != "X-Total-Count" {
+		t.Fatalf("Access-Control-Expose-Headers = %q, want X-Total-Count", got)
+	}
 }
 
 func hasVaryOrigin(header http.Header) bool {
@@ -1630,17 +1489,6 @@ func TestCORSWildcardOrigin(t *testing.T) {
 	if header.Get("Access-Control-Allow-Headers") == "" || header.Get("Access-Control-Max-Age") == "" {
 		t.Fatalf("preflight missing allow-headers (%q) or max-age (%q)",
 			header.Get("Access-Control-Allow-Headers"), header.Get("Access-Control-Max-Age"))
-	}
-
-	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/v1/assets/"+sac+"/supply", nil)
-	req.Header.Set("Origin", "https://plimsoll.example")
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if got := resp.Header.Get("Access-Control-Expose-Headers"); got != "X-Total-Count" {
-		t.Fatalf("Access-Control-Expose-Headers = %q, want X-Total-Count", got)
 	}
 }
 
@@ -1818,6 +1666,7 @@ func TestOpenAPISpec(t *testing.T) {
 	if !strings.Contains(string(body), "operationId: getCoverageNow") ||
 		!strings.Contains(string(body), "CoverageNow:") {
 		t.Error("expected the spec to document the current coverage endpoint and its schema")
+	}
 	if strings.Count(string(body), "X-Total-Count:") != 2 {
 		t.Error("expected the spec to document X-Total-Count on both history endpoints")
 	}
@@ -1833,18 +1682,14 @@ func (unreadable) LatestSupplies(context.Context, []string) (map[string]*coverag
 	return nil, errUnreadable
 }
 
-func (unreadable) LatestSupplies(context.Context, []string) (map[string]*coverage.Supply, error) {
-	return nil, errUnreadable
-}
 func (unreadable) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
 	return nil, errUnreadable
 }
+
 func (unreadable) LatestReportsBySAC(context.Context, []string) (map[string]map[uint32]coverage.Report, error) {
 	return nil, errUnreadable
 }
-func (unreadable) LatestReportsBySAC(context.Context, []string) (map[string]map[uint32]coverage.Report, error) {
-	return nil, errUnreadable
-}
+
 func (unreadable) ReportHistory(context.Context, string, int) ([]coverage.Report, error) {
 	return nil, errUnreadable
 }
@@ -1906,6 +1751,9 @@ func TestGraphQLRouteIsOptional(t *testing.T) {
 	srv.Close()
 	if !called || resp.StatusCode != http.StatusOK {
 		t.Fatalf("enabled /graphql called=%v status=%d", called, resp.StatusCode)
+	}
+}
+
 func TestWebhookDLQExposesDeliveryLatency(t *testing.T) {
 	manager := &webhookManagerFake{
 		webhooks: []store.Webhook{{ID: 12, URL: "https://receiver.example/hook"}},
@@ -1953,7 +1801,7 @@ func TestWebhookDLQExposesDeliveryLatency(t *testing.T) {
 	resp := request("/v1/webhooks/12/dlq", true)
 	defer resp.Body.Close()
 	var body struct {
-		Deliveries []struct {
+		FailedAttempts []struct {
 			ID                int64     `json:"id"`
 			WebhookID         int64     `json:"webhook_id"`
 			Event             string    `json:"event"`
@@ -1961,15 +1809,15 @@ func TestWebhookDLQExposesDeliveryLatency(t *testing.T) {
 			Error             string    `json:"error"`
 			DeliveryLatencyMS int64     `json:"delivery_latency_ms"`
 			AttemptedAt       time.Time `json:"attempted_at"`
-		} `json:"deliveries"`
+		} `json:"failed_attempts"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != http.StatusOK || len(body.Deliveries) != 1 {
+	if resp.StatusCode != http.StatusOK || len(body.FailedAttempts) != 1 {
 		t.Fatalf("DLQ status=%d body=%+v", resp.StatusCode, body)
 	}
-	entry := body.Deliveries[0]
+	entry := body.FailedAttempts[0]
 	if entry.ID != 34 || entry.WebhookID != 12 || entry.Event != "issuer_toml_changed" ||
 		entry.StatusCode != 503 || entry.Error == "" || entry.DeliveryLatencyMS != 912 ||
 		!entry.AttemptedAt.Equal(now) {
@@ -2112,12 +1960,54 @@ func TestDocsUI(t *testing.T) {
 }
 
 func TestMetricsEndpoint(t *testing.T) {
-	srv := server()
+	srv := httptest.NewServer((&Server{
+		Store:   newFake(),
+		Metrics: metrics.New(),
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:     func() time.Time { return now },
+	}).Handler())
 	defer srv.Close()
 
 	// Ensure vec metrics have at least one sample so they appear in /metrics output
 	metrics.DBQueryDuration.WithLabelValues("ping").Observe(0.001)
 	metrics.EventsIngestedTotal.WithLabelValues("asset_listed").Inc()
+
+	resp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d want 200", resp.StatusCode)
+	}
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
+
+	// Verify standard Go runtime metrics are exposed
+	if !strings.Contains(body, "go_goroutines") && !strings.Contains(body, "go_info") {
+		t.Error("expected Go runtime metrics in /metrics response")
+	}
+
+	// Verify custom metrics are present
+	customMetrics := []string{
+		"plimsoll_ingest_lag_ledgers",
+		"plimsoll_reports_per_minute",
+		"plimsoll_assets_active",
+		"plimsoll_db_query_duration_seconds",
+		"plimsoll_reports_ingested_total",
+		"plimsoll_events_ingested_total",
+		"plimsoll_ingest_last_event_age_seconds",
+	}
+	for _, m := range customMetrics {
+		if !strings.Contains(body, m) {
+			t.Errorf("expected metric %q in /metrics output", m)
+		}
+	}
+}
+
 // issuersFixture has three issuers: GISS with two fully reserved assets, GAUD
 // with one asset at 90% and GBARE with an asset that has no coverage at all.
 func issuersFixture() *fake {
@@ -2261,10 +2151,10 @@ func TestMetricsEndpointServesPrometheusText(t *testing.T) {
 	registry := metrics.NewRegistry()
 	registry.NewGauge("plimsoll_rpc_ledger_drift_ledgers", "Difference in ledgers.").Set(4)
 	srv := httptest.NewServer((&Server{
-		Store:   &fake{},
-		Metrics: registry,
-		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:     func() time.Time { return now },
+		Store:  &fake{},
+		Gauges: registry,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:    func() time.Time { return now },
 	}).Handler())
 	defer srv.Close()
 
@@ -2276,31 +2166,12 @@ func TestMetricsEndpointServesPrometheusText(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d want 200", resp.StatusCode)
 	}
-	bodyBytes, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := string(bodyBytes)
-
-	// Verify standard Go runtime metrics are exposed
-	if !strings.Contains(body, "go_goroutines") && !strings.Contains(body, "go_info") {
-		t.Error("expected Go runtime metrics in /metrics response")
-	}
-
-	// Verify custom metrics are present
-	customMetrics := []string{
-		"plimsoll_ingest_lag_ledgers",
-		"plimsoll_reports_per_minute",
-		"plimsoll_assets_active",
-		"plimsoll_db_query_duration_seconds",
-		"plimsoll_reports_ingested_total",
-		"plimsoll_events_ingested_total",
-		"plimsoll_ingest_last_event_age_seconds",
-	}
-	for _, m := range customMetrics {
-		if !strings.Contains(body, m) {
-			t.Errorf("expected metric %q in /metrics output", m)
-		}
+	if !strings.Contains(string(body), "plimsoll_rpc_ledger_drift_ledgers 4") {
+		t.Errorf("body = %q", string(body))
 	}
 }
 
@@ -2491,17 +2362,6 @@ func TestGetIssuerToml(t *testing.T) {
 	specResp.Body.Close()
 	if !strings.Contains(string(spec), "/v1/issuers/{issuer}/toml:") {
 		t.Fatal("openapi spec missing /v1/issuers/{issuer}/toml path")
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
-		t.Errorf("Content-Type = %q, want the Prometheus text format", got)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(body), "plimsoll_rpc_ledger_drift_ledgers 4") {
-		t.Errorf("body = %q", string(body))
 	}
 }
 
@@ -2537,4 +2397,62 @@ func TestReportersIncludeDeleted(t *testing.T) {
 	if body := get(t, srv, "/v1/reporters?include_deleted=maybe", 400); body["code"] != "invalid_include_deleted" {
 		t.Errorf("include_deleted=maybe: %+v", body)
 	}
+}
+
+func get(t *testing.T, srv *httptest.Server, path string, want int) map[string]any {
+	t.Helper()
+	resp, err := http.Get(srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		t.Fatalf("%s: status %d want %d", path, resp.StatusCode, want)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out
+}
+
+func serverWithCORS(origins ...string) *httptest.Server {
+	f := &fake{
+		assets: []coverage.Asset{{SAC: sac, Code: "PUSD", Issuer: "GISS"}},
+		supply: map[string]*coverage.Supply{
+			sac: {Amount: big.NewInt(1_000_0000000), Ledger: 100, PostedAt: now.Add(-time.Hour)},
+		},
+		reports: map[string]map[uint32]coverage.Report{
+			sac: {coverage.TierIssuerSigned: {
+				Tier: coverage.TierIssuerSigned, Amount: big.NewInt(1_020_0000000),
+				AsOf: now.Add(-2 * time.Hour), Reporter: "GISS", DocURI: "https://x",
+			}},
+		},
+		bodies: map[string][]byte{"abc": []byte(`{"total":"1"}`)},
+	}
+	s := &Server{
+		Store: f,
+		CORS:  origins,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:   func() time.Time { return now },
+	}
+	return httptest.NewServer(s.Handler())
+}
+
+// corsRequest performs a request and returns its status and headers. The body
+// is drained and closed here, so callers get no handle to leak.
+func corsRequest(t *testing.T, srv *httptest.Server, method, path, origin string) (int, http.Header) {
+	t.Helper()
+	req, err := http.NewRequest(method, srv.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, resp.Header
 }

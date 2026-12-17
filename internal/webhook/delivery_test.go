@@ -26,17 +26,9 @@ type recordedDelivery struct {
 type testSubscriptionStore struct {
 	webhooks   []store.Webhook
 	deliveries []recordedDelivery
-}
-
-type testSubscriptionStore struct {
-	webhooks []store.Webhook
-	dlq      []store.WebhookDLQ
-	nextID   int64
-}
-
-type testSubscriptionStore struct {
-	webhooks   []store.Webhook
-	deliveries []store.WebhookDelivery
+	attempts   []store.WebhookDelivery
+	dlq        []store.WebhookDLQ
+	nextID     int64
 }
 
 func (s *testSubscriptionStore) ListWebhooks(context.Context) ([]store.Webhook, error) {
@@ -45,6 +37,11 @@ func (s *testSubscriptionStore) ListWebhooks(context.Context) ([]store.Webhook, 
 
 func (s *testSubscriptionStore) RecordWebhookDelivery(_ context.Context, id int64, at time.Time, failure string) error {
 	s.deliveries = append(s.deliveries, recordedDelivery{id: id, at: at, failure: failure})
+	return nil
+}
+
+func (s *testSubscriptionStore) RecordWebhookAttempt(_ context.Context, d store.WebhookDelivery) error {
+	s.attempts = append(s.attempts, d)
 	return nil
 }
 
@@ -64,16 +61,6 @@ func (s *testSubscriptionStore) CreateWebhookDLQ(_ context.Context, webhookID in
 		LastError: lastError, Attempts: attempts,
 	})
 	return nil
-}
-
-func (s *testSubscriptionStore) ListWebhookDLQ(_ context.Context, webhookID int64, limit int) ([]store.WebhookDLQ, error) {
-	var out []store.WebhookDLQ
-	for _, item := range s.dlq {
-		if item.WebhookID == webhookID && len(out) < limit {
-			out = append(out, item)
-		}
-	}
-	return out, nil
 }
 
 func (s *testSubscriptionStore) GetWebhookDLQ(_ context.Context, webhookID, id int64) (store.WebhookDLQ, bool, error) {
@@ -106,11 +93,6 @@ func (s *testSubscriptionStore) DeleteWebhookDLQ(_ context.Context, webhookID, i
 	return false, nil
 }
 
-func (s *testSubscriptionStore) RecordWebhookDelivery(_ context.Context, d store.WebhookDelivery) error {
-	s.deliveries = append(s.deliveries, d)
-	return nil
-}
-
 func testCodec(t *testing.T) *SecretCodec {
 	t.Helper()
 	codec, err := NewSecretCodec(base64.StdEncoding.EncodeToString(make([]byte, 32)))
@@ -137,7 +119,6 @@ func TestDispatcherSignatureMatchesDocumentedReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	subs := &testSubscriptionStore{webhooks: []store.Webhook{{
-	dispatcher := NewDispatcher(&testSubscriptionStore{webhooks: []store.Webhook{{
 		ID: 1, URL: server.URL, SecretHash: SecretHash(secret), SecretCiphertext: ciphertext,
 	}}}
 	dispatcher := NewDispatcher(subs, codec)
@@ -198,6 +179,7 @@ func TestDispatcherFansOutAndTracksEachEndpoint(t *testing.T) {
 		{ID: 2, URL: bad.URL, SecretHash: SecretHash(secret), SecretCiphertext: ciphertext},
 	}}
 	dispatcher := NewDispatcher(subs, codec)
+	dispatcher.RetryDelay = 0
 	dispatcher.Client = &http.Client{Timeout: time.Second}
 
 	err = dispatcher.TOMLChanged(context.Background(), "GISSUER", "issuer.example", "old", "new")
@@ -320,10 +302,10 @@ func TestDispatcherRecordsDeliveryLatency(t *testing.T) {
 	if err := dispatcher.TOMLChanged(context.Background(), "GISSUER", "issuer.example", "old", "new"); err != nil {
 		t.Fatal(err)
 	}
-	if len(storage.deliveries) != 1 {
-		t.Fatalf("recorded %d deliveries, want 1", len(storage.deliveries))
+	if len(storage.attempts) != 1 {
+		t.Fatalf("recorded %d attempts, want 1", len(storage.attempts))
 	}
-	delivery := storage.deliveries[0]
+	delivery := storage.attempts[0]
 	if delivery.WebhookID != 7 || delivery.Event != "issuer_toml_changed" ||
 		delivery.StatusCode != http.StatusNoContent || delivery.Error != "" {
 		t.Fatalf("delivery = %+v", delivery)
@@ -352,15 +334,17 @@ func TestDispatcherRecordsFailedDeliveryLatency(t *testing.T) {
 		ID: 7, URL: server.URL, SecretHash: SecretHash(secret), SecretCiphertext: ciphertext,
 	}}}
 	dispatcher := NewDispatcher(storage, codec)
+	dispatcher.RetryDelay = 0
 	dispatcher.Client = &http.Client{Timeout: time.Second}
 
 	if err := dispatcher.TOMLChanged(context.Background(), "GISSUER", "issuer.example", "old", "new"); err == nil {
 		t.Fatal("expected the failed delivery to be reported")
 	}
-	if len(storage.deliveries) != 1 {
-		t.Fatalf("recorded %d deliveries, want 1", len(storage.deliveries))
+	// Every attempt is logged, retries included.
+	if len(storage.attempts) != maxRetries+1 {
+		t.Fatalf("recorded %d attempts, want %d", len(storage.attempts), maxRetries+1)
 	}
-	delivery := storage.deliveries[0]
+	delivery := storage.attempts[0]
 	if delivery.StatusCode != http.StatusServiceUnavailable || delivery.Error == "" {
 		t.Fatalf("delivery = %+v", delivery)
 	}

@@ -26,12 +26,6 @@ jobs:
             -ldflags="-X github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo.Version=${GITHUB_REF_NAME} \
               -X github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo.Commit=${GITHUB_SHA}" \
             -o bin/plimsoll-indexer ./cmd/plimsoll-indexer
-        run: go build -o bin/plimsoll-indexer ./cmd/plimsoll-indexer
-      - name: Verify OpenAPI spec
-        run: |
-          go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc6
-          make generate
-          git diff --exit-code docs/openapi.yaml
       # The published spec is generated from the API's route table. Regenerate
       # it and fail when the result differs from what is committed, so an
       # undocumented API change cannot land.
@@ -54,3 +48,26 @@ jobs:
         run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
       - name: staticcheck
         run: staticcheck ./...
+
+  # Runs the built binary against a real Stellar node: a fresh Postgres, a
+  # signed transaction, its event ingested and stored, and a clean shutdown.
+  # Everything else in CI uses fakes for the network.
+  smoke:
+    name: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Pinned so a new Quickstart release cannot fail unrelated pull requests.
+      # This is stellar/quickstart:latest of 2026-12-03; bump it on purpose.
+      PLIMSOLL_E2E_IMAGE: stellar/quickstart@sha256:fcf2846f875e21226f3913dd0ef8baf8ab9db89047dc2c65b971837f4423e201
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Pull Quickstart
+        run: docker pull --quiet "$PLIMSOLL_E2E_IMAGE"
+      - name: Smoke test against a local Quickstart node
+        env:
+          PLIMSOLL_E2E: "1"
+        run: go test ./internal/e2e/ -run 'TestStandalone|TestIngestAgainstLocalRPC|TestSmoke' -count=1 -v -timeout 15m

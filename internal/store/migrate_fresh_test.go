@@ -55,6 +55,9 @@ func TestMigrationsApplyStepByStepOnFreshDatabase(t *testing.T) {
 	stepwise := newDatabase(t)
 	p := testPool(t, stepwise)
 	for i, v := range versions {
+		if i+1 < len(versions) && versions[i+1] == v {
+			continue // Migrations sharing a version apply together.
+		}
 		if err := migrate(ctx, p, migrationsUpTo(t, v)); err != nil {
 			t.Fatalf("apply migrations up to %04d: %v", v, err)
 		}

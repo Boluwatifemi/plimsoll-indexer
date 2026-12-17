@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
 
@@ -27,6 +28,7 @@ type reconcileStore interface {
 	ReportReporterAddresses(ctx context.Context) ([]string, error)
 	SaveChainReporter(ctx context.Context, r coverage.Reporter) (bool, error)
 	MarkReporterInactive(ctx context.Context, address string) (bool, error)
+	SaveChainStake(ctx context.Context, address string, stake *big.Int) (bool, error)
 }
 
 // Reconciler reads each listed asset's current supply snapshot and reserve
@@ -168,6 +170,7 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 	}
 
 	var errs []error
+	stakes := true
 	for addr := range seen {
 		addrVal, err := soroban.AddressVal(addr)
 		if err != nil {
@@ -183,6 +186,17 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("decode get_reporter %s: %w", addr, err))
 			continue
+		}
+		if stakes {
+			err := rc.reconcileStake(ctx, addr, addrVal)
+			if soroban.IsMissingFunction(err) {
+				// A registry from before stakes existed. Its reporters' stakes
+				// stay unknown, and there is no point asking for the others.
+				rc.Log.Debug("registry does not track stakes; skipping them")
+				stakes = false
+			} else if err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if state != nil {
 			metadataVal, err := rc.Invoker.Read(ctx, rc.ReporterRegistryID, "get_reporter_metadata", []xdr.ScVal{addrVal})
@@ -229,4 +243,26 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// reconcileStake reads the stake the registry tracks for one reporter. Stakes
+// change rarely, so after an ingestion gap the next stake_changed event could
+// be months away.
+func (rc *Reconciler) reconcileStake(ctx context.Context, addr string, addrVal xdr.ScVal) error {
+	res, err := rc.Invoker.Read(ctx, rc.ReporterRegistryID, "stake_of", []xdr.ScVal{addrVal})
+	if err != nil {
+		return fmt.Errorf("stake_of %s: %w", addr, err)
+	}
+	stake, err := soroban.AsI128(res)
+	if err != nil {
+		return fmt.Errorf("decode stake_of %s: %w", addr, err)
+	}
+	changed, err := rc.Store.SaveChainStake(ctx, addr, stake)
+	if err != nil {
+		return err
+	}
+	if changed {
+		rc.Log.Info("updated a reporter's stake from registry contract state", "address", addr, "stake", stake.String())
+	}
+	return nil
 }

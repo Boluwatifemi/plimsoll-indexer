@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -33,9 +34,10 @@ const quickstartImage = "stellar/quickstart:latest"
 
 // network is a running quickstart container, started once per test binary.
 var (
-	once    sync.Once
-	netErr  error
-	cleanup func()
+	once   sync.Once
+	netErr error
+	// cleanup removes the container, printing its log first when a test failed.
+	cleanup func(failed bool)
 )
 
 func startNetwork(t *testing.T) {
@@ -44,7 +46,8 @@ func startNetwork(t *testing.T) {
 		t.Skip("set PLIMSOLL_E2E=1 to run against a local Stellar network (needs Docker)")
 	}
 	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker not found on PATH")
+		// Asked for explicitly, so a skip would read as a pass in CI.
+		t.Fatal("PLIMSOLL_E2E=1 needs docker on PATH")
 	}
 	once.Do(func() {
 		image := os.Getenv("PLIMSOLL_E2E_IMAGE")
@@ -60,7 +63,13 @@ func startNetwork(t *testing.T) {
 			netErr = &runError{string(out), err}
 			return
 		}
-		cleanup = func() { _ = exec.Command("docker", "rm", "-f", name).Run() }
+		cleanup = func(failed bool) {
+			if failed {
+				log, _ := exec.Command("docker", "logs", "--tail", "100", name).CombinedOutput()
+				fmt.Fprintf(os.Stderr, "quickstart log:\n%s\n", log)
+			}
+			_ = exec.Command("docker", "rm", "-f", name).Run()
+		}
 	})
 	if netErr != nil {
 		t.Fatalf("start quickstart: %v", netErr)
@@ -78,7 +87,7 @@ func (e *runError) Error() string { return e.err.Error() + ": " + e.out }
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if cleanup != nil {
-		cleanup()
+		cleanup(code != 0)
 	}
 	os.Exit(code)
 }
@@ -103,8 +112,8 @@ func standaloneConfig(t *testing.T) config.Config {
 	for k, v := range map[string]string{
 		"NETWORK":              "standalone",
 		"DATABASE_URL":         "postgres://unused",
-		"COVERAGE_LEDGER_ID":   "unused",
-		"REPORTER_REGISTRY_ID": "unused",
+		"COVERAGE_LEDGER_ID":   randomContract(t),
+		"REPORTER_REGISTRY_ID": randomContract(t),
 	} {
 		t.Setenv(k, v)
 	}

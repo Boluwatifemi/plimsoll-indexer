@@ -47,6 +47,9 @@ func TestLoadMigrationsAllowsVersionReuse(t *testing.T) {
 	}
 	if ms[0].key() != "0001_a" || ms[1].key() != "0001_b" {
 		t.Fatalf("keys = %q, %q", ms[0].key(), ms[1].key())
+	}
+}
+
 // Branches merged in the same release can land two migrations with one version.
 // They must both run, in name order, because each is recorded by its name.
 func TestLoadMigrationsAllowsSharedVersions(t *testing.T) {
@@ -74,15 +77,6 @@ func TestLoadMigrationsRejectsMistakes(t *testing.T) {
 		files fstest.MapFS
 		want  string
 	}{
-		"gap":          {fstest.MapFS{"0001_a.sql": sql, "0003_c.sql": sql}, "migration 0002 is missing"},
-		"no first":     {fstest.MapFS{"0002_b.sql": sql}, "migration 0001 is missing"},
-		"no number":    {fstest.MapFS{"initial.sql": sql}, `"initial.sql" is not named`},
-		"short number": {fstest.MapFS{"1_initial.sql": sql}, `"1_initial.sql" is not named`},
-		"not sql":      {fstest.MapFS{"0001_a.txt": sql}, `"0001_a.txt" is not named`},
-		"upper case":   {fstest.MapFS{"0001_Initial.sql": sql}, `"0001_Initial.sql" is not named`},
-		"subdirectory": {fstest.MapFS{"0001_a.sql/x": sql}, `"0001_a.sql" is not named`},
-		"stray file":   {fstest.MapFS{"0001_a.sql": sql, "README.md": sql}, `"README.md" is not named`},
-		"version zero": {fstest.MapFS{"0000_a.sql": sql, "0001_b.sql": sql}, `"0000_a.sql": versions start at 0001`},
 		"gap":            {fstest.MapFS{"0001_a.sql": sql, "0003_c.sql": sql}, "migration 0002 is missing"},
 		"no first":       {fstest.MapFS{"0002_b.sql": sql}, "migration 0001 is missing"},
 		"duplicate name": {fstest.MapFS{"0001_a.sql": sql, "0002_a.sql": sql}, `two migrations are named "a"`},
@@ -167,19 +161,17 @@ func schemaOf(t *testing.T, url string) []string {
 	return out
 }
 
-// embeddedVersions is every migration version compiled into the binary, in
-// order: what a database is at once Open has run.
+// embeddedVersions is the version of every migration compiled into the binary, in
+// order, repeated when migrations share one: what a database is at once Open has run.
 func embeddedVersions(t *testing.T) []int {
 	t.Helper()
 	ms, err := loadMigrations(migrationsFS())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []int
+	out := make([]int, len(ms))
 	for i, m := range ms {
-		if i == 0 || m.Version != ms[i-1].Version {
-			out = append(out, m.Version)
-		}
+		out[i] = m.Version
 	}
 	return out
 }
@@ -201,20 +193,6 @@ func appliedVersions(t *testing.T, url string) []int {
 		t.Fatal(err)
 	}
 	return v
-}
-
-// embeddedVersions is every migration compiled into the binary, in order.
-func embeddedVersions(t *testing.T) []int {
-	t.Helper()
-	ms, err := loadMigrations(migrationsFS())
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := make([]int, 0, len(ms))
-	for _, m := range ms {
-		out = append(out, m.Version)
-	}
-	return out
 }
 
 func schemaDiff(a, b []string) []string {
@@ -244,17 +222,6 @@ func TestFreshAndExistingDatabasesEndAtTheSameSchema(t *testing.T) {
 	}
 	if got, want := appliedVersions(t, fresh), embeddedVersions(t); !slices.Equal(got, want) {
 		t.Fatalf("fresh database recorded %v, want %v", got, want)
-	wantVersions := embeddedVersions(t)
-	if got := appliedVersions(t, fresh); !slices.Equal(got, wantVersions) {
-		t.Fatalf("fresh database recorded %v, want %v", got, wantVersions)
-	if got := appliedVersions(t, fresh); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
-		t.Fatalf("fresh database recorded %v, want [1 2 3]", got)
-	if got := appliedVersions(t, fresh); len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 {
-		t.Fatalf("fresh database recorded %v, want [1 2 3 4]", got)
-	if got := appliedVersions(t, fresh); len(got) != 6 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 || got[5] != 6 {
-		t.Fatalf("fresh database recorded %v, want [1 2 3 4 5 6]", got)
-	if got := appliedVersions(t, fresh); len(got) != 5 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 {
-		t.Fatalf("fresh database recorded %v, want [1 2 3 4 5]", got)
 	}
 
 	for name, schema := range map[string]string{
@@ -286,16 +253,6 @@ func TestFreshAndExistingDatabasesEndAtTheSameSchema(t *testing.T) {
 			}
 			if got, want := appliedVersions(t, url), embeddedVersions(t); !slices.Equal(got, want) {
 				t.Fatalf("recorded %v, want %v", got, want)
-			if got := appliedVersions(t, url); !slices.Equal(got, wantVersions) {
-				t.Fatalf("recorded %v, want %v", got, wantVersions)
-			if got := appliedVersions(t, url); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
-				t.Fatalf("recorded %v, want [1 2 3]", got)
-			if got := appliedVersions(t, url); len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 {
-				t.Fatalf("recorded %v, want [1 2 3 4]", got)
-			if got := appliedVersions(t, url); len(got) != 6 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 || got[5] != 6 {
-				t.Fatalf("recorded %v, want [1 2 3 4 5 6]", got)
-			if got := appliedVersions(t, url); len(got) != 5 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 {
-				t.Fatalf("recorded %v, want [1 2 3 4 5]", got)
 			}
 			a, err := s.GetAsset(context.Background(), "CSAC")
 			if err != nil || a.Code != "PUSD" {
@@ -304,7 +261,7 @@ func TestFreshAndExistingDatabasesEndAtTheSameSchema(t *testing.T) {
 			if body, err := s.Breakdown(context.Background(), "h1"); err != nil || string(body) != `{"total":"5"}` {
 				t.Fatalf("existing breakdown after migration: %q, %v", body, err)
 			}
-			reporters, err := s.Reporters(context.Background())
+			reporters, err := s.Reporters(context.Background(), false)
 			if err != nil || len(reporters) != 1 || reporters[0].DisplayName != "Acme" {
 				t.Fatalf("existing reporter after migration: %+v, %v", reporters, err)
 			}
@@ -322,17 +279,6 @@ func TestReopeningAppliesNothingTwice(t *testing.T) {
 	s2.Close()
 	if got, want := appliedVersions(t, url), embeddedVersions(t); !slices.Equal(got, want) {
 		t.Fatalf("recorded %v, want %v", got, want)
-	want := embeddedVersions(t)
-	if got := appliedVersions(t, url); !slices.Equal(got, want) {
-		t.Fatalf("recorded %v, want %v", got, want)
-	if got := appliedVersions(t, url); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
-		t.Fatalf("recorded %v, want [1 2 3]", got)
-	if got := appliedVersions(t, url); len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 {
-		t.Fatalf("recorded %v, want [1 2 3 4]", got)
-	if got := appliedVersions(t, url); len(got) != 6 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 || got[5] != 6 {
-		t.Fatalf("recorded %v, want [1 2 3 4 5 6]", got)
-	if got := appliedVersions(t, url); len(got) != 5 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 {
-		t.Fatalf("recorded %v, want [1 2 3 4 5]", got)
 	}
 }
 
@@ -366,17 +312,6 @@ func TestConcurrentStartsDoNotRace(t *testing.T) {
 	}
 	if got, want := appliedVersions(t, url), embeddedVersions(t); !slices.Equal(got, want) {
 		t.Fatalf("recorded %v, want %v", got, want)
-	want := embeddedVersions(t)
-	if got := appliedVersions(t, url); !slices.Equal(got, want) {
-		t.Fatalf("recorded %v, want %v", got, want)
-	if got := appliedVersions(t, url); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
-		t.Fatalf("recorded %v, want [1 2 3]", got)
-	if got := appliedVersions(t, url); len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 {
-		t.Fatalf("recorded %v, want [1 2 3 4]", got)
-	if got := appliedVersions(t, url); len(got) != 6 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 || got[5] != 6 {
-		t.Fatalf("recorded %v, want [1 2 3 4 5 6]", got)
-	if got := appliedVersions(t, url); len(got) != 5 || got[0] != 1 || got[1] != 2 || got[2] != 3 || got[3] != 4 || got[4] != 5 {
-		t.Fatalf("recorded %v, want [1 2 3 4 5]", got)
 	}
 }
 
@@ -465,14 +400,55 @@ func TestMigrateAppliesNewMigrationWithPreviouslyAppliedVersion(t *testing.T) {
 	if !tableExists(t, p, "first_migration") || !tableExists(t, p, "second_migration") {
 		t.Fatal("shared-version migrations were not both applied")
 	}
-	var name string
-	if err := p.QueryRow(ctx, `SELECT name FROM schema_migrations WHERE version = 1`).Scan(&name); err != nil {
-		t.Fatal(err)
-	}
-	if name != "first,second" {
-		t.Fatalf("recorded migration names = %q, want %q", name, "first,second")
+	if got := appliedNames(t, url); !slices.Equal(got, []string{"first", "second"}) {
+		t.Fatalf("recorded migration names = %q, want first and second", got)
 	}
 	if err := migrate(ctx, p, combined); err != nil {
 		t.Fatalf("reapply migrations: %v", err)
+	}
+}
+
+func appliedNames(t *testing.T, url string) []string {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// Indexers used to key schema_migrations by version and record migrations that
+// shared one as a single row with comma-joined names. Such a database must keep
+// those migrations applied, not run them again.
+func TestMigrateReadsCommaJoinedNames(t *testing.T) {
+	ctx := context.Background()
+	url := newDatabase(t)
+	p := testPool(t, url)
+	execSQL(t, url, `CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`)
+	execSQL(t, url, `INSERT INTO schema_migrations (version, name) VALUES (1, 'first,second')`)
+	execSQL(t, url, `CREATE TABLE numbers (n INT)`)
+
+	// first and second fail if they run a second time; third was renumbered
+	// after release and is new to this database.
+	if err := migrate(ctx, p, fstest.MapFS{
+		"0001_first.sql":  {Data: []byte(`CREATE TABLE numbers (n INT)`)},
+		"0002_second.sql": {Data: []byte(`ALTER TABLE missing ADD COLUMN m INT`)},
+		"0002_third.sql":  {Data: []byte(`ALTER TABLE numbers ADD COLUMN m INT`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedNames(t, url); !slices.Equal(got, []string{"first,second", "third"}) {
+		t.Fatalf("recorded names = %q", got)
 	}
 }

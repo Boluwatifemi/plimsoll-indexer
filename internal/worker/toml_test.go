@@ -24,12 +24,9 @@ func (tomlTestHorizon) HomeDomain(context.Context, string) (string, error) {
 type tomlTestStore struct {
 	assets       []coverage.Asset
 	hashes       map[string]string
+	contents     map[string]string
 	changed      int
 	attestations []string
-	assets   []coverage.Asset
-	hashes   map[string]string
-	contents map[string]string
-	changed  int
 }
 
 func (s *tomlTestStore) ListAssets(context.Context) ([]coverage.Asset, error) {
@@ -45,7 +42,6 @@ func (s *tomlTestStore) RecordAttestation(_ context.Context, sac, url, hash stri
 	return nil
 }
 
-func (s *tomlTestStore) SaveIssuerTomlSnapshot(_ context.Context, issuer, _, hash string, _ time.Time) (string, bool, error) {
 func (s *tomlTestStore) SaveIssuerTomlSnapshotWithContent(_ context.Context, issuer, _, hash, content string, _ time.Time) (string, bool, error) {
 	old := s.hashes[issuer]
 	if old == hash {

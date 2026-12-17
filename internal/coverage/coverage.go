@@ -71,6 +71,9 @@ type Supply struct {
 	// carries the transaction above, or "chain" for one read back from contract
 	// state after an ingestion gap, where tx_hash is empty.
 	Source string `json:"source"`
+	// ProtocolVersion is the semver the event was written under, nil when the
+	// event does not carry one or the row was read back from contract state.
+	ProtocolVersion *string `json:"protocol_version"`
 }
 
 type Report struct {
@@ -86,6 +89,8 @@ type Report struct {
 	// DocCheck is the result of the last document hash verification:
 	// "match", "mismatch", "unreachable", or empty when not yet checked.
 	DocCheck string `json:"doc_check,omitempty"`
+	// ProtocolVersion is as on Supply.
+	ProtocolVersion *string `json:"protocol_version"`
 }
 
 // DocCheckTask is the minimum data the doc checker needs to verify one reserve
@@ -103,7 +108,23 @@ type Reporter struct {
 	DisplayName string    `json:"display_name"`
 	WebsiteURI  *string   `json:"website_uri"`
 	ContactHash *string   `json:"contact_hash"`
+	Active      bool      `json:"active"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// DeletedAt is when the registry revoked the reporter; nil while active.
+	DeletedAt *time.Time `json:"deleted_at"`
+	// Tier is the strongest reserve-report tier this reporter has posted, or 0
+	// when they have never posted a report. The registry carries a role, not a
+	// tier: a reporter's weight comes from the reports they sign.
+	Tier uint32 `json:"-"`
+	// AssetCount and ReportCount are derived from the reporter's reserve
+	// reports, so they describe indexed evidence rather than the registry.
+	AssetCount  int `json:"asset_count"`
+	ReportCount int `json:"report_count"`
+	// ReputationScore and ExpiresAt are registry fields that current contract
+	// deployments do not expose. They stay nil rather than being guessed; see
+	// plimsoll-contracts#72 and plimsoll-contracts#92.
+	ReputationScore *int32     `json:"reputation_score"`
+	ExpiresAt       *time.Time `json:"expires_at"`
 }
 
 // Dispute is a challenge to one reserve report, identified by the asset and
@@ -140,24 +161,6 @@ type IssuerTomlSnapshot struct {
 	SHA256Hash string    `json:"sha256_hash"`
 	Content    string    `json:"content"`
 	FetchedAt  time.Time `json:"fetched_at"`
-	Address   string    `json:"address"`
-	Role      uint32    `json:"-"`
-	Name      string    `json:"name"`
-	Active    bool      `json:"active"`
-	UpdatedAt time.Time `json:"updated_at"`
-	// Tier is the strongest reserve-report tier this reporter has posted, or 0
-	// when they have never posted a report. The registry carries a role, not a
-	// tier: a reporter's weight comes from the reports they sign.
-	Tier uint32 `json:"-"`
-	// AssetCount and ReportCount are derived from the reporter's reserve
-	// reports, so they describe indexed evidence rather than the registry.
-	AssetCount  int `json:"asset_count"`
-	ReportCount int `json:"report_count"`
-	// ReputationScore and ExpiresAt are registry fields that current contract
-	// deployments do not expose. They stay nil rather than being guessed; see
-	// plimsoll-contracts#72 and plimsoll-contracts#92.
-	ReputationScore *int32     `json:"reputation_score"`
-	ExpiresAt       *time.Time `json:"expires_at"`
 }
 
 // Result mirrors the contract's Coverage struct.

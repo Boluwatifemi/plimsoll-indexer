@@ -22,14 +22,15 @@ import (
 	"github.com/stellar/go-stellar-sdk/keypair"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/changelog"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/config"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/graphql"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/horizon"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/netclient"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/stellartoml"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
@@ -38,37 +39,28 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "verify" {
-		os.Exit(runVerifyCommand(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "replay" {
-		os.Exit(runReplayCommand(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(runHealthcheck())
-	}
-	if len(os.Args) > 1 && os.Args[1] == "keygen" {
-		os.Exit(runKeygenCommand(os.Args[2:]))
-	if len(os.Args) > 1 && os.Args[1] == "reindex" {
-		os.Exit(runReindexCommand(os.Args[2:]))
-	if len(os.Args) > 1 && os.Args[1] == "backfill" {
-		os.Exit(runBackfillCommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		args := os.Args[2:]
+		switch os.Args[1] {
+		case "verify":
+			os.Exit(runVerifyCommand(args))
+		case "replay":
+			os.Exit(runReplayCommand(args, os.Stdout, os.Stderr))
+		case "healthcheck":
+			os.Exit(runHealthcheck())
+		case "keygen":
+			os.Exit(runKeygenCommand(args))
+		case "migrate":
+			os.Exit(runMigrateCommand(args))
+		case "reindex":
+			os.Exit(runReindexCommand(args))
+		case "backfill":
+			os.Exit(runBackfillCommand(args))
+		case "backfill-event-type":
+			os.Exit(runBackfillEventTypeCommand(args))
+		}
 	}
 
-	cfg, err := config.Load()
-	loggers := newComponentLoggers(os.Stdout, config.LogLevels{
-		Default: cfg.LogLevel,
-		API:     cfg.LogLevelAPI,
-		Worker:  cfg.LogLevelWorker,
-		Ingest:  cfg.LogLevelIngest,
-	})
-	if err != nil {
-		loggers.base.Error("invalid configuration", "err", err)
-		os.Exit(1)
-	}
-	build := buildinfo.Get()
-	log.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go)
-	if err := run(cfg, build, log); err != nil {
 	// Validate the environment before any I/O (database, RPC or listener) so
 	// an operator gets every problem at once in a readable table.
 	cfg, report := config.Validate()
@@ -76,20 +68,28 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid configuration:\n\n%s", report.Table())
 		os.Exit(1)
 	}
-	log := newLogger(cfg.LogLevel)
-	if err := run(cfg, log); err != nil {
-		log.Error("indexer stopped", "err", err)
-	if err := run(cfg, loggers); err != nil {
+	loggers := newComponentLoggers(os.Stdout, config.LogLevels{
+		Default: cfg.LogLevel,
+		API:     cfg.LogLevelAPI,
+		Worker:  cfg.LogLevelWorker,
+		Ingest:  cfg.LogLevelIngest,
+	})
+	build := buildinfo.Get()
+	loggers.base.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go)
+	if err := run(cfg, build, loggers); err != nil {
 		loggers.base.Error("indexer stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(cfg config.Config, build buildinfo.Info, log *slog.Logger) error {
-func run(cfg config.Config, loggers *componentLoggers) error {
+func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
+	log := loggers.base
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	jobs := &jobGroup{}
+
+	stopReload := watchLogLevelReload(ctx, loggers, config.LoadLogLevels)
+	defer stopReload()
 
 	secretsProvider, err := secrets.New(ctx, cfg.SecretsProvider)
 	if err != nil {
@@ -104,52 +104,55 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 	}
 
 	db, err := store.OpenWithPassword(ctx, cfg.DatabaseURL, cfg.DatabasePassword)
-	stopReload := watchLogLevelReload(ctx, loggers, config.LoadLogLevels)
-	defer stopReload()
-
-	db, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
+	// Ingestion publishes into this hub, and /v1/events streams from it. It is
+	// in-process: one instance fans out to its own clients, and a reconnecting
+	// client replays what it missed from Postgres.
+	hub := events.NewHub(events.DefaultMaxSubscribers)
+	db.Publisher = hub
+
 	// Every RPC call goes through the rate-limit transport, so a node that
 	// answers 429 backs the caller off, honouring Retry-After, instead of
 	// failing the tick and retrying on the next one. Underneath it the
-	// keep-alive transport keeps connections open across ties and negotiates
+	// keep-alive transport keeps connections open across ticks and negotiates
 	// HTTP/2, which the RPC endpoints and Horizon both support.
 	rpcHTTP := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: soroban.NewRateLimitTransport(
 			netclient.Transport(cfg.HTTPKeepAlive), log.With("component", "rpc")),
 	}
-	rpc := rpcclient.NewClient(cfg.RPCURL, rpcHTTP)
-	// Ingestion publishes into this hub, and /v1/events streams from it. It is
-	// in-process: one instance fans out to its own clients, and a reconnecting
-	// client replays what it missed from Postgres.
-	hub := events.NewHub(events.DefaultMaxSubscribers)
-	db.Publisher = hub
-	var rpcClients []worker.EventSource
-	for _, u := range cfg.RPCURLs {
-		c := rpcclient.NewClient(u, &http.Client{Timeout: 30 * time.Second})
-		defer c.Close()
-		rpcClients = append(rpcClients, c)
+	// One client per configured endpoint, primary first. Ingestion fails over
+	// along the list and the drift monitor compares the endpoints.
+	rpcClients := make([]worker.EventSource, 0, len(cfg.RPCURLs))
+	rpcEndpoints := make(map[string]worker.LedgerSource, len(cfg.RPCURLs))
+	var rpc *rpcclient.Client
+	for _, url := range cfg.RPCURLs {
+		client := rpcclient.NewClient(url, rpcHTTP)
+		defer client.Close()
+		rpcClients = append(rpcClients, client)
+		rpcEndpoints[url] = client
+		if rpc == nil {
+			rpc = client
+		}
 	}
-
-	rpc := rpcclient.NewClient(cfg.RPCURL, &http.Client{Timeout: 30 * time.Second})
-	defer rpc.Close()
 	hz := horizon.NewClient(cfg.HorizonURL)
 	hz.HTTP = netclient.New(20*time.Second, cfg.HTTPKeepAlive)
 
+	// observations stays nil unless METRICS_ENABLED. It is assigned to
+	// interface fields below only when set: a nil *Metrics stored in an
+	// interface is not a nil interface.
 	var observations *metrics.Metrics
 	if cfg.MetricsEnabled {
 		observations = metrics.New()
 		log.Info("Prometheus metrics enabled", "path", "/metrics")
 	}
-
-	// The gauges the API serves at /metrics. The drift monitor fills them from
-	// the workers below.
-	registry := metrics.NewRegistry()
+	// The gauges the API always serves at /metrics. The drift monitor fills
+	// them from the workers below.
+	gauges := metrics.NewRegistry()
 
 	var webhookCodec *webhook.SecretCodec
 	var webhookDispatcher *webhook.Dispatcher
@@ -161,81 +164,57 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		webhookDispatcher = webhook.NewDispatcher(db, webhookCodec)
 	}
 
-	ingestLog := loggers.ingest.With("job", "ingest")
-	ingester := &worker.Ingester{
-		RPC:         rpc,
-		RPCs:        rpcClients,
-		RPCURLs:     cfg.RPCURLs,
-		Store:       db,
-		ContractIDs: []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
-		RegistryID:  cfg.ReporterRegistryID,
-		StartLedger: cfg.StartLedger,
-		Workers:     cfg.IngestWorkers,
-		Log:         log.With("job", "ingest"),
-		RPC:                    rpc,
-		Store:                  db,
-		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
-		StartLedger:            cfg.StartLedger,
-		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
-		Log:                    log.With("job", "ingest"),
-		Metrics:     observations,
-		Log:         ingestLog,
-	}
-	// Coverage bond events come from the bond contract, when one is
-	// configured; without it ingestion follows the same contracts as before.
-	bondContractID, err := config.BondContractID()
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-	ingester.ContractIDs = worker.WithBondContract(ingester.ContractIDs, bondContractID)
-	if bondContractID != "" {
-		log.Info("coverage bond indexing enabled", "bond_contract_id", bondContractID)
-	}
 	// Every configured endpoint is asked for its latest ledger on each tick, so
 	// an endpoint that falls behind the others is visible before it serves
 	// stale events.
-	rpcEndpoints := make(map[string]worker.LedgerSource, len(cfg.RPCURLs))
-	for _, url := range cfg.RPCURLs {
-		if url == cfg.RPCURL {
-			rpcEndpoints[url] = rpc
-			continue
-		}
-		extra := rpcclient.NewClient(url, rpcHTTP)
-		defer extra.Close()
-		rpcEndpoints[url] = extra
-	}
-	driftMonitor := worker.NewDriftMonitor(rpcEndpoints, cfg.MaxRPCDriftLedgers, registry, log.With("job", "rpc-drift"))
+	driftLog := loggers.worker.With("job", "rpc-drift")
+	driftMonitor := worker.NewDriftMonitor(rpcEndpoints, cfg.MaxRPCDriftLedgers, gauges, driftLog)
 	if len(rpcEndpoints) > 1 {
-		log.Info("RPC drift detection enabled", "endpoints", len(rpcEndpoints), "max_drift_ledgers", cfg.MaxRPCDriftLedgers)
+		driftLog.Info("RPC drift detection enabled", "endpoints", len(rpcEndpoints), "max_drift_ledgers", cfg.MaxRPCDriftLedgers)
 	}
-	go every(ctx, cfg.IngestInterval, log.With("job", "rpc-drift"), driftMonitor.Run)
+	jobs.startEvery(ctx, "rpc-drift", cfg.IngestInterval, driftLog, driftMonitor.Run)
 
 	// Ingest once before the other jobs start, so they see the listed assets.
+	ingestLog := loggers.ingest.With("job", "ingest")
+	ingester := &worker.Ingester{
+		RPC:                    rpc,
+		RPCs:                   rpcClients,
+		RPCURLs:                cfg.RPCURLs,
+		Store:                  db,
+		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
+		StartLedger:            cfg.StartLedger,
+		Workers:                cfg.IngestWorkers,
+		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
+		Log:                    ingestLog,
+	}
+	if observations != nil {
+		ingester.Metrics = observations
+	}
 	if err := ingester.Run(ctx); err != nil {
 		ingestLog.Error("initial ingest failed", "err", err)
 	}
-	jobs.startEvery(ctx, "ingest", cfg.IngestInterval, log.With("job", "ingest"), ingester.Run)
+	jobs.startEvery(ctx, "ingest", cfg.IngestInterval, ingestLog, ingester.Run)
 
 	// Reporter registrations get their own cursor and a shorter interval, so a
 	// new reporter reaches /v1/reporters within about one ledger instead of
 	// waiting for the next reconcile pass. It runs once here, like the main
 	// ingester, so a registration made while the process was down is indexed
 	// before the API starts answering.
-	if cfg.ReporterRegistryID != "" {
-		reporterIngester := &worker.Ingester{
-			RPC:         rpc,
-			Store:       db,
-			ContractIDs: []string{cfg.ReporterRegistryID},
-			RegistryID:  cfg.ReporterRegistryID,
-			StartLedger: cfg.StartLedger,
-			Log:         log.With("job", "reporters"),
-		}
-		if err := reporterIngester.RunReporters(ctx); err != nil {
-			log.Error("initial reporter ingest failed", "err", err)
-		}
-		go every(ctx, cfg.ReporterInterval, log.With("job", "reporters"), reporterIngester.RunReporters)
+	reportersLog := loggers.ingest.With("job", "reporters")
+	reporterIngester := &worker.Ingester{
+		RPC:         rpc,
+		RPCs:        rpcClients,
+		RPCURLs:     cfg.RPCURLs,
+		Store:       db,
+		ContractIDs: []string{cfg.ReporterRegistryID},
+		RegistryID:  cfg.ReporterRegistryID,
+		StartLedger: cfg.StartLedger,
+		Log:         reportersLog,
 	}
-	go every(ctx, cfg.IngestInterval, ingestLog, ingester.Run)
+	if err := reporterIngester.RunReporters(ctx); err != nil {
+		reportersLog.Error("initial reporter ingest failed", "err", err)
+	}
+	jobs.startEvery(ctx, "reporters", cfg.ReporterInterval, reportersLog, reporterIngester.RunReporters)
 
 	// Repairs what an ingestion gap lost by reading contract state back.
 	// Reading is simulation, so this needs no key and runs even on an instance
@@ -246,62 +225,53 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		Store:              db,
 		LedgerID:           cfg.CoverageLedgerID,
 		ReporterRegistryID: cfg.ReporterRegistryID,
-		Log:                log.With("job", "reconcile"),
-		Invoker:  &soroban.Reader{RPC: rpc},
-		Store:    db,
-		LedgerID: cfg.CoverageLedgerID,
-		Log:      reconcileLog,
+		Log:                reconcileLog,
 	}
 	if err := reconciler.Run(ctx); err != nil {
 		reconcileLog.Error("initial reconcile failed", "err", err)
 	}
-	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, log.With("job", "reconcile"), reconciler.Run)
-	go every(ctx, cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
 
 	tomlLog := loggers.worker.With("job", "toml")
 	tomlSync := &worker.TomlSync{
 		Horizon:     hz,
 		Fetcher:     stellartoml.NewFetcher(),
 		Store:       db,
-		Webhooks:    webhookDispatcher,
 		Attestation: stellartoml.NewDocumentFetcher(),
 		MaxAge:      cfg.TomlInterval,
-		Log:         log.With("job", "toml"),
+		Log:         tomlLog,
+		Now:         time.Now,
+	}
+	if webhookDispatcher != nil {
+		tomlSync.Webhooks = webhookDispatcher
 	}
 	// Checks every minute; each asset is refreshed once per TOML_INTERVAL.
-	jobs.startEvery(ctx, "toml", time.Minute, log.With("job", "toml"), tomlSync.Run)
+	jobs.startEvery(ctx, "toml", time.Minute, tomlLog, tomlSync.Run)
 
 	if cfg.WebhookSigningSecret != "" {
+		notifierLog := loggers.worker.With("job", "webhooks")
 		notifier := &worker.WebhookNotifier{
 			Store:  db,
 			Secret: cfg.WebhookSigningSecret,
-			Log:    log.With("job", "webhooks"),
+			Log:    notifierLog,
 			Now:    time.Now,
 		}
-		go every(ctx, cfg.WebhookInterval, log.With("job", "webhooks"), notifier.Run)
+		jobs.startEvery(ctx, "webhooks", cfg.WebhookInterval, notifierLog, notifier.Run)
 	}
 
+	retentionLog := loggers.worker.With("job", "retention")
 	if cfg.RetentionDays > 0 {
 		retention := &worker.Retention{
 			Store: db,
 			Days:  cfg.RetentionDays,
-			Log:   log.With("job", "retention"),
+			Log:   retentionLog,
 			Now:   time.Now,
 		}
-		log.Info("retention enabled", "days", cfg.RetentionDays)
-		go every(ctx, 24*time.Hour, log.With("job", "retention"), retention.Run)
+		retentionLog.Info("retention enabled", "days", cfg.RetentionDays)
+		jobs.startEvery(ctx, "retention", 24*time.Hour, retentionLog, retention.Run)
 	} else {
-		log.Info("retention disabled (RETENTION_DAYS=0)")
+		retentionLog.Info("retention disabled (RETENTION_DAYS=0)")
 	}
-		Horizon:  hz,
-		Fetcher:  stellartoml.NewFetcher(),
-		Store:    db,
-		Webhooks: webhookDispatcher,
-		MaxAge:   cfg.TomlInterval,
-		Log:      tomlLog,
-	}
-	// Checks every minute; each asset is refreshed once per TOML_INTERVAL.
-	go every(ctx, time.Minute, tomlLog, tomlSync.Run)
 
 	if cfg.KeepAwakeURL != "" {
 		keepAwake := worker.NewKeepAwake(cfg.KeepAwakeURL)
@@ -324,31 +294,24 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		if err != nil {
 			return errors.New("SUPPLY_POSTER_SECRET is not a valid secret seed")
 		}
-		invoker := &soroban.Invoker{
-			RPC:        rpc,
-			Signer:     signer,
-			Passphrase: cfg.NetworkPassphrase,
-		}
 		posterLog := loggers.worker.With("job", "poster")
 		poster := &worker.Poster{
-			Horizon:      hz,
-			RPC:          rpc,
-			Invoker:      invoker,
+			Horizon: hz,
+			RPC:     rpc,
+			Invoker: &soroban.Invoker{
+				RPC:        rpc,
+				Signer:     signer,
+				Passphrase: cfg.NetworkPassphrase,
+			},
 			Store:        db,
 			LedgerID:     cfg.CoverageLedgerID,
 			RepostAfter:  cfg.RepostAfter,
 			DecimalCheck: cfg.DecimalCheckEnabled,
-			Log:          log.With("job", "poster"),
+			Log:          posterLog,
 			Now:          time.Now,
-			Horizon:     hz,
-			RPC:         rpc,
-			Invoker:     invoker,
-			Store:       db,
-			LedgerID:    cfg.CoverageLedgerID,
-			RepostAfter: cfg.RepostAfter,
-			Log:         posterLog,
-			Now:         time.Now,
-			Metrics:     observations,
+		}
+		if observations != nil {
+			poster.Metrics = observations
 		}
 		// Left nil when no second Horizon is configured: comparing hz against
 		// itself would always agree and prove nothing.
@@ -356,22 +319,14 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 			check := horizon.NewClient(cfg.HorizonCheckURL)
 			check.HTTP = netclient.New(20*time.Second, cfg.HTTPKeepAlive)
 			poster.HorizonCheck = check
-			log.Info("supply cross-check enabled", "check_horizon", cfg.HorizonCheckURL)
-			poster.HorizonCheck = horizon.NewClient(cfg.HorizonCheckURL)
 			posterLog.Info("supply cross-check enabled", "check_horizon", cfg.HorizonCheckURL)
 		} else {
 			posterLog.Info("supply cross-check disabled (HORIZON_CHECK_URL not set)")
 		}
-		log.Info("supply posting enabled", "poster", signer.Address())
-		jobs.startEvery(ctx, "poster", cfg.PostInterval, log.With("job", "poster"), poster.Run)
-
-	} else {
-		log.Info("supply posting disabled (no poster secret configured)")
 		posterLog.Info("supply posting enabled", "poster", signer.Address())
-		go every(ctx, cfg.PostInterval, posterLog, poster.Run)
-
+		jobs.startEvery(ctx, "poster", cfg.PostInterval, posterLog, poster.Run)
 	} else {
-		loggers.worker.Info("supply posting disabled (SUPPLY_POSTER_SECRET not set)")
+		loggers.worker.Info("supply posting disabled (no poster secret configured)")
 	}
 
 	var graphqlHandler http.Handler
@@ -380,6 +335,8 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
+	}
+
 	// A malformed changelog would break the published API contract, so refuse
 	// to start rather than serve it.
 	changes, err := changelog.Load()
@@ -387,48 +344,39 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		return err
 	}
 
+	apiServer := &api.Server{
+		Store: db,
+		Network: api.NetworkInfo{
+			NetworkPassphrase:  cfg.NetworkPassphrase,
+			RPCURL:             cfg.RPCURL,
+			HorizonURL:         cfg.HorizonURL,
+			CoverageLedgerID:   cfg.CoverageLedgerID,
+			ReporterRegistryID: cfg.ReporterRegistryID,
+		},
+		CORS:                 cfg.CORSOrigins,
+		Log:                  loggers.api.With("component", "api"),
+		Now:                  time.Now,
+		Build:                build,
+		GraphQL:              graphqlHandler,
+		WebhookStore:         db,
+		WebhookAdminToken:    cfg.WebhookAdminToken,
+		WebhookAPIKeys:       cfg.WebhookAPIKeys,
+		WebhookCodec:         webhookCodec,
+		CoverageWebhooks:     db,
+		WebhookSigningSecret: cfg.WebhookSigningSecret,
+		Changelog:            changes,
+		Events:               hub,
+		// Closing ctx ends live streams so shutdown does not wait on them.
+		Done:    ctx.Done(),
+		Gauges:  gauges,
+		Metrics: observations,
+	}
+	if webhookDispatcher != nil {
+		apiServer.WebhookRetryer = webhookDispatcher
+	}
 	srv := &http.Server{
-		Addr: ":" + cfg.Port,
-		Handler: (&api.Server{
-			Store:             db,
-			WebhookStore:      db,
-			WebhookRetryer:    webhookDispatcher,
-			WebhookAdminToken: cfg.WebhookAdminToken,
-			WebhookAPIKeys:    cfg.WebhookAPIKeys,
-			WebhookCodec:      webhookCodec,
-			Network: api.NetworkInfo{
-				NetworkPassphrase:  cfg.NetworkPassphrase,
-				RPCURL:             cfg.RPCURL,
-				HorizonURL:         cfg.HorizonURL,
-				CoverageLedgerID:   cfg.CoverageLedgerID,
-				ReporterRegistryID: cfg.ReporterRegistryID,
-			},
-			CoverageWebhooks:     db,
-			WebhookSigningSecret: cfg.WebhookSigningSecret,
-			Metrics:              registry,
-			CORS:                 cfg.CORSOrigins,
-			Log:                  log.With("component", "api"),
-			Now:                  time.Now,
-			Changelog:            changes,
-			CORS:   cfg.CORSOrigins,
-			Log:    log.With("component", "api"),
-			Now:    time.Now,
-			Events: hub,
-			// Closing ctx ends live streams so shutdown does not wait on them.
-			Done: ctx.Done(),
-			CORS:    cfg.CORSOrigins,
-			Log:     log.With("component", "api"),
-			Now:     time.Now,
-			GraphQL: graphqlHandler,
-			CORS:      cfg.CORSOrigins,
-			Log:       loggers.api.With("component", "api"),
-			Now:       time.Now,
-			Changelog: changes,
-			CORS:    cfg.CORSOrigins,
-			Metrics: observations,
-			Log:     log.With("component", "api"),
-			Now:     time.Now,
-		}).Handler(),
+		Addr:              ":" + cfg.Port,
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second, // Bounds the time clients can spend sending request bodies.
 		WriteTimeout:      30 * time.Second, // Closes connections when clients stall while receiving responses.
@@ -444,13 +392,12 @@ func run(cfg config.Config, loggers *componentLoggers) error {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 	loggers.api.Info("listening", "addr", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		stop()
-		jobs.wait(shutdownRemaining(shutdownDeadline.Load(), cfg.ShutdownTimeout), log)
-		return err
-	}
+	err = srv.ListenAndServe()
 	stop()
 	jobs.wait(shutdownRemaining(shutdownDeadline.Load(), cfg.ShutdownTimeout), log)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
 	return nil
 }
 
@@ -584,6 +531,12 @@ func runHealthcheck() int {
 	}
 	fmt.Fprintf(os.Stderr, "healthcheck: status %d\n", resp.StatusCode)
 	return 1
+}
+
+// newLogger is the logger of the one-off subcommands, which have no components
+// to tune separately.
+func newLogger(level string) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: config.ParseLogLevel(level)}))
 }
 
 type componentLoggers struct {

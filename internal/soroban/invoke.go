@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -129,6 +130,14 @@ type Reader struct {
 // submitted or paid for.
 func (r *Reader) Read(ctx context.Context, contractID, fn string, args []xdr.ScVal) (xdr.ScVal, error) {
 	return simulateRead(ctx, r.RPC, placeholderSource, contractID, fn, args)
+}
+
+// IsMissingFunction reports whether a read failed because the deployed contract
+// does not export the function, which is how a contract older than this indexer
+// answers. The host has no dedicated code for it; a wasm export lookup is the
+// only thing that raises MissingValue from the VM.
+func IsMissingFunction(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Error(WasmVm, MissingValue)")
 }
 
 func simulateRead(ctx context.Context, rpc Simulator, source, contractID, fn string, args []xdr.ScVal) (xdr.ScVal, error) {

@@ -191,17 +191,13 @@ func (f *fakeRPC) GetLatestLedger(context.Context) (protocol.GetLatestLedgerResp
 }
 
 type fakeStore struct {
-	progress store.Progress
-	raw      [][]soroban.RawEvent
-	applied  [][]any
-	names    []string
-	cursors  []string
-	ledgers  []uint32
-	replayed [][]any
 	progress     store.Progress
+	raw          [][]soroban.RawEvent
 	applied      [][]any
+	names        []string
 	cursors      []string
 	ledgers      []uint32
+	replayed     [][]any
 	reports      []store.ReporterLatestReport
 	reportErr    error
 	reportChecks int
@@ -223,6 +219,8 @@ func (f *fakeStore) ApplyEvents(_ context.Context, name, cursor string, ledger u
 func (f *fakeStore) ApplyReplayEvents(_ context.Context, events []any) (store.ReplaySummary, error) {
 	f.replayed = append(f.replayed, events)
 	return store.SummarizeReplay(events), nil
+}
+
 func (f *fakeStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
 	f.reportChecks++
 	return f.reports, f.reportErr
@@ -404,7 +402,7 @@ func (s *eventTrackingStore) Progress(context.Context, string) (store.Progress, 
 	return store.Progress{}, nil
 }
 
-func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, _ []soroban.RawEvent, events []any) error {
+func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, raw []soroban.RawEvent, events []any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.names[name] = true
@@ -417,6 +415,10 @@ func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ ui
 		s.eventIDs[supply.ID]++
 	}
 	return nil
+}
+
+func (s *eventTrackingStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
+	return nil, nil
 }
 
 func TestIngesterRunsContractStreamsConcurrentlyWithoutDuplicates(t *testing.T) {
@@ -491,17 +493,23 @@ func TestRunStoresEveryEventRaw(t *testing.T) {
 	}
 	if len(db.applied) != 1 || len(db.applied[0]) != 1 {
 		t.Fatalf("want one typed row, got %v", db.applied)
+	}
+}
+
 type testLogHandler struct {
 	records []slog.Record
 }
 
 func (h *testLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
 func (h *testLogHandler) Handle(_ context.Context, r slog.Record) error {
 	h.records = append(h.records, r)
 	return nil
 }
+
 func (h *testLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *testLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *testLogHandler) WithGroup(string) slog.Handler { return h }
 
 func TestFailoverToNextEndpointOnConnectionFailure(t *testing.T) {
 	page := supplyPostedPage(t)

@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// BenchmarkLatestReports measures the read GET /v1/assets performs for every
+// BenchmarkLatestReportsViewAndTable measures the read GET /v1/assets performs for every
 // asset: first through latest_coverage, then through the DISTINCT ON query it
 // replaced. Run it with `go test ./internal/store -run '^$' -bench LatestReports`.
-func BenchmarkLatestReports(b *testing.B) {
+func BenchmarkLatestReportsViewAndTable(b *testing.B) {
 	s, _ := openStore(b)
 	sacs := seedLatestReportsBenchmark(b, s, 250, 60)
 

@@ -12,7 +12,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	_ "embed"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
@@ -27,29 +26,19 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
-	"github.com/plimsoll-protocol/plimsoll-indexer/docs"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/changelog"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
-)
-
-//go:embed openapi.yaml
-var openAPISpec []byte
-
-// is_covered has no default arguments on chain, so the shortcut endpoint owns
-// its defaults: 100% backing, fresh within a day, at any report tier.
-const (
-	defaultCoveredMinBps uint32 = 10_000
-	defaultCoveredMaxAge        = 24 * time.Hour
 )
 
 // Reader is what the API needs from storage.
@@ -70,7 +59,8 @@ type Reader interface {
 	SeriesSupply(ctx context.Context, sac string, from, to time.Time) ([]coverage.Supply, error)
 	SeriesReports(ctx context.Context, sac string, from, to time.Time) ([]coverage.Report, error)
 	ReportHistoryCount(ctx context.Context, sac string) (int64, error)
-	Reporters(ctx context.Context) ([]coverage.Reporter, error)
+	// AssetReporterStakes backs the per-asset credibility weights.
+	AssetReporterStakes(ctx context.Context, sac string, minTier uint32) ([]coverage.ReporterStake, error)
 	Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error)
 	Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error)
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
@@ -79,6 +69,9 @@ type Reader interface {
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	// EventsSince backs Last-Event-ID resume from stored events.
 	EventsSince(ctx context.Context, after string, limit int) ([]any, error)
+	Stats(ctx context.Context, dayStart time.Time) (store.Stats, error)
+	GetVault(ctx context.Context, sac string) (coverage.Vault, error)
+	LatestIssuerToml(ctx context.Context, issuer string) (coverage.IssuerTomlSnapshot, error)
 }
 
 // CoverageWebhookStore is what the API needs to manage coverage threshold
@@ -96,9 +89,6 @@ type assetCursor struct {
 	Version int    `json:"v"`
 	Code    string `json:"code"`
 	Issuer  string `json:"issuer"`
-	Stats(ctx context.Context, dayStart time.Time) (store.Stats, error)
-	GetVault(ctx context.Context, sac string) (coverage.Vault, error)
-	LatestIssuerToml(ctx context.Context, issuer string) (coverage.IssuerTomlSnapshot, error)
 }
 
 // issuerCursor is the keyset of GET /v1/issuers: the asset count and address of
@@ -130,14 +120,16 @@ type Server struct {
 	CORS    []string
 	Log     *slog.Logger
 	Now     func() time.Time
+	// Build is served at /v1/version.
+	Build buildinfo.Info
+
+	// GraphQL, when set, is mounted at /graphql. It is nil unless
+	// ENABLE_GRAPHQL=true.
+	GraphQL http.Handler
 
 	// WebhookStore, WebhookCodec and WebhookAdminToken manage issuer TOML
 	// change subscriptions at /v1/webhooks. All three must be set; otherwise
 	// those endpoints answer 503.
-	// GraphQL, when set, is mounted at /graphql. It is nil unless
-	// ENABLE_GRAPHQL=true.
-	GraphQL http.Handler
-	Store             Reader
 	WebhookStore      WebhookManager
 	WebhookRetryer    WebhookRetryer
 	WebhookAdminToken string
@@ -152,11 +144,6 @@ type Server struct {
 	// Changelog is the breaking-change history served at /v1/changelog. It is
 	// loaded from the hand-maintained CHANGELOG.yaml at start-up.
 	Changelog []changelog.Entry
-	Network           NetworkInfo
-	CORS              []string
-	Metrics           *metrics.Metrics
-	Log               *slog.Logger
-	Now               func() time.Time
 
 	// Events is the live broadcaster fed by ingestion. Nil answers 503.
 	Events *events.Hub
@@ -168,9 +155,14 @@ type Server struct {
 	// not wait on connections that never go idle.
 	Done <-chan struct{}
 
-	// Metrics publishes the indexer's gauges at /metrics in the Prometheus
-	// text format. Nil leaves that endpoint answering 404.
-	Metrics *metrics.Registry
+	// Gauges are the figures the workers publish, such as RPC ledger drift.
+	// Metrics is the ingest, poster and request instrumentation METRICS_ENABLED
+	// turns on. /metrics serves whichever are set and answers 404 with neither.
+	Gauges  *metrics.Registry
+	Metrics *metrics.Metrics
+
+	statsMu    sync.Mutex
+	statsEntry *statsEntry
 }
 
 // WebhookManager manages the endpoints of one API key. apiKey is the
@@ -181,17 +173,12 @@ type WebhookManager interface {
 	ListWebhooks(ctx context.Context) ([]store.Webhook, error)
 	ListWebhooksForKey(ctx context.Context, ownerKeyHash string) ([]store.Webhook, error)
 	DeleteWebhook(ctx context.Context, id int64, ownerKeyHash string, allowLegacyAdmin bool) error
-	CreateWebhook(context.Context, string, string, []byte) (store.Webhook, error)
-	ListWebhooks(context.Context) ([]store.Webhook, error)
-	GetWebhook(context.Context, int64) (store.Webhook, bool, error)
-	DeleteWebhook(context.Context, int64) (bool, error)
-	ListWebhookDLQ(context.Context, int64, int) ([]store.WebhookDLQ, error)
 }
 
+// WebhookRetryer redelivers one dead-lettered payload. It reports false when
+// the webhook has no such entry.
 type WebhookRetryer interface {
-	RetryWebhookDLQ(context.Context, int64, int64) (bool, error)
-	statsMu    sync.Mutex
-	statsEntry *statsEntry
+	RetryWebhookDLQ(ctx context.Context, webhookID, deliveryID int64) (bool, error)
 }
 
 // statsCacheTTL is how long /v1/stats serves an aggregate set before reading
@@ -203,52 +190,40 @@ type statsEntry struct {
 	expires time.Time
 }
 
-// WebhookDLQReader exposes failed delivery attempts. It is separate from
-// WebhookManager so management-only stores need not implement it.
+// WebhookDLQReader exposes an endpoint's failed deliveries: the payloads that
+// exhausted their retries, and the log of every failed attempt with its
+// latency. It is separate from WebhookManager so management-only stores need
+// not implement it.
 type WebhookDLQReader interface {
 	GetWebhook(context.Context, int64) (store.Webhook, bool, error)
-	ListWebhookDLQ(context.Context, int64, int) ([]store.WebhookDelivery, error)
+	ListWebhookDLQ(context.Context, int64, int) ([]store.WebhookDLQ, error)
+	ListFailedWebhookAttempts(context.Context, int64, int) ([]store.WebhookDelivery, error)
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /metrics", s.metrics)
-	mux.HandleFunc("GET /openapi.yaml", s.openAPI)
-	mux.HandleFunc("GET /docs", s.docsUI)
-	mux.HandleFunc("GET /docs/", s.docsUI)
-	mux.HandleFunc("GET /v1/network", s.network)
-	mux.HandleFunc("GET /v1/version", s.version)
-	mux.HandleFunc("GET /v1/assets", s.listAssets)
-	mux.HandleFunc("GET /v1/assets/search", s.searchAssets)
-	mux.HandleFunc("POST /v1/assets/batch-covered", s.batchCoverage)
-	mux.HandleFunc("GET /v1/assets/{sac}", s.getAsset)
-	mux.HandleFunc("HEAD /v1/assets/{sac}", s.headAsset)
-	mux.HandleFunc("GET /v1/assets/{sac}/supply", s.supplyHistory)
-	mux.HandleFunc("GET /v1/assets/{sac}/reports", s.reportHistory)
-	mux.HandleFunc("GET /v1/assets/{sac}/reports/export.csv", s.reportExport)
-	mux.HandleFunc("GET /v1/assets/{sac}/coverage/now", s.coverageNow)
-	mux.HandleFunc("GET /v1/assets/{sac}/coverage", s.coverageSeries)
-	mux.HandleFunc("GET /v1/assets/{sac}/vault", s.getAssetVault)
-	mux.HandleFunc("GET /v1/issuers/{issuer}/toml", s.getIssuerToml)
-	mux.HandleFunc("GET /v1/assets/{sac}/audit", s.auditHistory)
-	mux.HandleFunc("GET /v1/reporters", s.reporters)
-	mux.HandleFunc("GET /v1/issuers", s.listIssuers)
-	mux.HandleFunc("GET /v1/changelog", s.changelog)
-	mux.HandleFunc("GET /v1/stats", s.stats)
-	mux.HandleFunc("GET /v1/breakdowns/{hash}", s.breakdown)
-	mux.HandleFunc("GET /v1/events", s.events)
+	// The route table is the only list of endpoints: serving and documentation
+	// both come from it (see routes.go).
+	for _, rt := range routes() {
+		if rt.ServedBy != "" {
+			continue
+		}
+		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
+			rt.Handle(s, w, r)
+		})
+	}
+	// The documentation page also answers with a trailing slash.
+	mux.HandleFunc("GET /docs/{$}", s.docsUI)
 	if s.GraphQL != nil {
 		mux.Handle("/graphql", s.GraphQL)
 	}
-	mux.HandleFunc("POST /v1/webhooks", s.createWebhook)
-	mux.HandleFunc("GET /v1/webhooks", s.listWebhooks)
-	mux.HandleFunc("GET /v1/webhooks/{id}/dlq", s.listWebhookDLQ)
-	mux.HandleFunc("POST /v1/webhooks/{id}/dlq/{delivery_id}/retry", s.retryWebhookDLQ)
-	mux.HandleFunc("DELETE /v1/webhooks/{id}", s.deleteWebhook)
-	mux.HandleFunc("POST /v1/coverage-webhooks", s.createCoverageWebhook)
-	mux.HandleFunc("DELETE /v1/coverage-webhooks/{id}", s.deleteCoverageWebhook)
-	return s.compress(s.cors(errorEnvelope(mux)))
+	// Request metrics wrap the mux directly: the mux sets the matched pattern
+	// on the request it is given, which is what they are labelled with.
+	var h http.Handler = mux
+	if s.Metrics != nil {
+		h = s.Metrics.Middleware(h)
+	}
+	return s.compress(s.cors(errorEnvelope(h)))
 }
 
 func (s *Server) compress(next http.Handler) http.Handler {
@@ -264,17 +239,6 @@ func (s *Server) compress(next http.Handler) http.Handler {
 			s.Log.Error("write compressed API response", "err", err)
 		}
 	})
-	if s.Metrics != nil {
-		mux.Handle("GET /metrics", s.Metrics.Handler())
-		return s.Metrics.Middleware(s.cors(mux))
-	// The route table is the only list of endpoints: serving and documentation
-	// both come from it (see routes.go).
-	for _, rt := range routes() {
-		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
-			rt.Handle(s, w, r)
-		})
-	}
-	return s.cors(mux)
 }
 
 // ---- JSON shapes ----------------------------------------------------------
@@ -368,6 +332,8 @@ type reporterJSON struct {
 type vaultJSON struct {
 	ReserveBalance string `json:"reserve_balance"`
 	coverage.Vault
+}
+
 // issuerJSON is one issuer in GET /v1/issuers. Covered is true only when every
 // listed asset has a live coverage figure and all of them are at 100% or more,
 // which is what ?covered=true filters on.
@@ -425,6 +391,8 @@ type webhookDLQJSON struct {
 	LastError string          `json:"last_error"`
 	Attempts  int             `json:"attempts"`
 	FailedAt  time.Time       `json:"failed_at"`
+}
+
 type webhookDeliveryJSON struct {
 	ID                int64     `json:"id"`
 	WebhookID         int64     `json:"webhook_id"`
@@ -564,44 +532,31 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// @Summary Prometheus metrics endpoint
-// @Description Exposes standard Go runtime metrics plus custom indexer metrics.
-// @Tags metrics
-// @Produce text/plain
-// @Success 200 {string} string "Prometheus text exposition format"
-// @Router /metrics [get]
+// metrics serves the Prometheus figures: the gauges the workers publish, such
+// as the ledger each RPC endpoint reports, and with METRICS_ENABLED the ingest,
+// poster, request and Go runtime metrics.
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	if s.Store != nil {
-		if assets, err := s.Store.ListAssets(r.Context()); err == nil {
-			metrics.ActiveAssets.Set(float64(len(assets)))
-		}
-		if p, err := s.Store.Progress(r.Context(), "plimsoll-events"); err == nil && !p.EventAt.IsZero() {
-			now := time.Now()
-			if s.Now != nil {
-				now = s.Now()
-			}
-			metrics.IngestLastEventAgeSeconds.Set(float64(now.Sub(p.EventAt).Seconds()))
-		}
-	}
-	promhttp.Handler().ServeHTTP(w, r)
-}
-
-// @Summary Get OpenAPI 3.0 specification
-// @Description Serves the OpenAPI specification in YAML format.
-// @Tags docs
-// @Produce application/yaml
-// @Success 200 {string} string "OpenAPI YAML specification"
-// @Router /openapi.yaml [get]
-// metrics serves the Prometheus gauges the workers publish, such as the ledger
-// each RPC endpoint reports and the drift between them.
-func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
-	if s.Metrics == nil {
+	if s.Gauges == nil && s.Metrics == nil {
 		writeError(w, http.StatusNotFound, codeNotFound, "metrics are not enabled")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if err := s.Metrics.WritePrometheus(w); err != nil && s.Log != nil {
+	if s.Gauges != nil {
+		if err := s.Gauges.WritePrometheus(w); err != nil {
+			s.Log.Error("write metrics", "err", err)
+			return
+		}
+	}
+	if s.Metrics == nil {
+		return
+	}
+	if assets, err := s.Store.ListAssets(r.Context()); err == nil {
+		metrics.ActiveAssets.Set(float64(len(assets)))
+	}
+	if p, err := s.Store.Progress(r.Context(), store.LegacyIngestCursorName); err == nil && !p.EventAt.IsZero() {
+		metrics.IngestLastEventAgeSeconds.Set(s.Now().Sub(p.EventAt).Seconds())
+	}
+	if err := s.Metrics.WritePrometheus(w); err != nil {
 		s.Log.Error("write metrics", "err", err)
 	}
 }
@@ -609,7 +564,7 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) openAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(docs.OpenAPISpec)
+	_, _ = w.Write(openAPISpec)
 }
 
 const swaggerUIHTML = `<!DOCTYPE html>
@@ -646,14 +601,6 @@ func (s *Server) docsUI(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(swaggerUIHTML))
 }
 
-// @Summary Discover network parameters and contract IDs
-// @Description Discover network parameters and contract IDs for client configuration.
-// @Tags network
-// @Produce json
-// @Success 200 {object} NetworkInfo
-// @Router /v1/network [get]
-func (s *Server) network(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.Network)
 func (s *Server) network(w http.ResponseWriter, r *http.Request) {
 	s.writeConditionalJSON(w, r, http.StatusOK, s.Network)
 }
@@ -742,13 +689,11 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]assetJSON, 0, len(assets))
 	for _, a := range assets {
-		aj, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
 		doc, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
 		if err != nil {
 			s.fail(w, err)
 			return
 		}
-		out = append(out, aj)
 		out = append(out, doc)
 	}
 	body := map[string]any{"assets": out}
@@ -766,7 +711,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) searchAssets(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
-		writeError(w, http.StatusBadRequest, "query parameter q is required and cannot be empty")
+		writeErrorMessage(w, http.StatusBadRequest, "query parameter q is required and cannot be empty")
 		return
 	}
 	minTier, ok := parseTier(w, r)
@@ -784,6 +729,15 @@ func (s *Server) searchAssets(w http.ResponseWriter, r *http.Request) {
 	out := make([]assetJSON, 0, len(assets))
 	for _, a := range assets {
 		aj, err := s.assemble(r.Context(), a, minTier)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		out = append(out, aj)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"assets": out})
+}
+
 // issuerScanLimit caps how many issuers one request walks while a filter is
 // applied, so a filtered page cannot scan the whole table.
 const issuerScanLimit = 1000
@@ -824,21 +778,6 @@ func (s *Server) listIssuers(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, err)
 			return
 		}
-		out = append(out, aj)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"assets": out})
-}
-
-// @Summary Get asset details, latest supply, reports, and coverage
-// @Description Returns the specified asset with its coverage calculation and report history.
-// @Tags assets
-// @Produce json
-// @Param sac path string true "Stellar Asset Contract address"
-// @Param min_tier query int false "Minimum report tier" Enums(1, 2, 3) default(1)
-// @Success 200 {object} map[string]any
-// @Failure 400 {object} map[string]string
-// @Failure 404 {object} map[string]string
-// @Router /v1/assets/{sac} [get]
 		pageFull = len(page) == limit+1
 		if len(page) == 0 {
 			break
@@ -994,12 +933,11 @@ func pageIssuers(issuers []store.Issuer, limit, afterCount int, afterAddress str
 }
 
 func (s *Server) getAsset(w http.ResponseWriter, r *http.Request) {
-	// Go 1.22+'s ServeMux rejects a literal GET /v1/assets/covered alongside
-	// HEAD /v1/assets/{sac}: the literal is more specific by path but less
-	// specific by method, so neither pattern wins. Dispatch the reserved name
-	// here instead of registering a conflicting literal route.
-	if r.PathValue("sac") == "covered" {
-		s.coveredAssets(w, r)
+	// A GET route also matches HEAD, and HEAD must not be a route of its own:
+	// ServeMux rejects HEAD /v1/assets/{sac} next to a literal such as
+	// GET /v1/assets/search, because neither pattern is the more specific.
+	if r.Method == http.MethodHead {
+		s.headAsset(w, r)
 		return
 	}
 	sac, ok := parseSAC(w, r)
@@ -1107,9 +1045,6 @@ func (s *Server) assemble(ctx context.Context, a coverage.Asset, minTier uint32)
 	return s.assembleWithData(ctx, a, supplies[a.SAC], reportsBySAC[a.SAC], minTier)
 }
 
-// assembleWithData builds the asset document from figures that were already
-// read for a whole page, so listing N assets does not issue four queries per
-// asset.
 // assembleWithData builds one asset document from data already in hand, so a
 // page of assets can fetch every supply and report in a single query. It reads
 // the issuer's attestation document, which is why it needs the context.
@@ -1120,21 +1055,10 @@ func (s *Server) assembleWithData(ctx context.Context, a coverage.Asset, sp *cov
 	}
 	tomlBody, err := withAttestation(a.Toml, att, attErr == nil)
 	if err != nil {
-		return nil, nil, err
+		return assetJSON{}, err
 	}
-	out := s.assembleWithData(a, supplies[a.SAC], reportsBySAC[a.SAC], minTier)
-	out.Toml = tomlBody
-	return out, nil
-}
-
-func (s *Server) assembleWithData(a coverage.Asset, sp *coverage.Supply, reports map[uint32]coverage.Report, minTier uint32) assetJSON {
-	return sp, reports, nil
-}
-
-func (s *Server) assembleFrom(a coverage.Asset, minTier uint32, sp *coverage.Supply, reports map[uint32]coverage.Report) assetJSON {
 	out := assetJSON{
 		Asset:         a,
-		Toml:          json.RawMessage("null"),
 		Toml:          tomlBody,
 		TomlCheckedAt: a.TomlCheckedAt,
 		Supply:        toSupply(sp),
@@ -1143,9 +1067,6 @@ func (s *Server) assembleFrom(a coverage.Asset, minTier uint32, sp *coverage.Sup
 	}
 	if a.TomlError != "" {
 		out.TomlError = &a.TomlError
-	}
-	if len(a.Toml) > 0 {
-		out.Toml = a.Toml
 	}
 	for tier, rep := range reports {
 		out.Reports[coverage.TierName(tier)] = toReport(rep)
@@ -1217,7 +1138,6 @@ func (s *Server) supplyHistory(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		out = append(out, toSupply(&list[i]))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"supply": out, "next_before": nextBefore})
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, map[string]any{"supply": out})
 }
@@ -1256,17 +1176,47 @@ func (s *Server) reportHistory(w http.ResponseWriter, r *http.Request) {
 	for _, rep := range list {
 		out = append(out, toReport(rep))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reports": out, "next_before": nextBefore})
+	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
+	writeJSON(w, http.StatusOK, map[string]any{"reports": out})
 }
 
+// covered answers the contract's is_covered question for one asset, with the
+// reason behind the verdict.
 func (s *Server) covered(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
 	minBps, ok := parseMinBps(w, r)
 	if !ok {
 		return
 	}
 	maxAge, ok := parseMaxAge(w, r)
+	if !ok {
+		return
+	}
+	minTier, ok := parseTier(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	sp, err := s.Store.LatestSupply(r.Context(), sac)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	reports, err := s.Store.LatestReports(r.Context(), sac)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	covered, reason := coverage.CoverageStatus(sp, reports, minTier, s.Now(), minBps, maxAge)
+	writeJSON(w, http.StatusOK, map[string]any{"covered": covered, "reason": reason})
+}
+
 func (s *Server) coverageSeries(w http.ResponseWriter, r *http.Request) {
-func (s *Server) getAssetVault(w http.ResponseWriter, r *http.Request) {
 	sac, ok := parseSAC(w, r)
 	if !ok {
 		return
@@ -1275,7 +1225,62 @@ func (s *Server) getAssetVault(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sp, err := s.Store.LatestSupply(r.Context(), r.PathValue("sac"))
+	to, ok := parseTimeQuery(w, r, "to", s.Now().UTC())
+	if !ok {
+		return
+	}
+	from, ok := parseTimeQuery(w, r, "from", to.Add(-24*time.Hour))
+	if !ok {
+		return
+	}
+	interval, rawInterval, ok := parseInterval(w, r)
+	if !ok {
+		return
+	}
+	if !from.Before(to) {
+		writeErrorMessage(w, http.StatusBadRequest, "from must be before to")
+		return
+	}
+	if to.Sub(from)/interval+1 > maxSeriesPoints {
+		writeErrorMessage(w, http.StatusBadRequest, "range has more than 1000 points; use a larger interval")
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	supply, err := s.Store.SeriesSupply(r.Context(), sac, from, to)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	reports, err := s.Store.SeriesReports(r.Context(), sac, from, to)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	points := coverage.Series(supply, reports, minTier, from, to, interval)
+	out := seriesJSON{
+		SAC:      sac,
+		MinTier:  coverage.TierName(minTier),
+		Interval: rawInterval,
+		From:     from,
+		To:       to,
+		Points:   make([]seriesPointJSON, 0, len(points)),
+	}
+	for _, p := range points {
+		out.Points = append(out.Points, seriesPointJSON{
+			At:       p.At.UTC(),
+			Coverage: toCoverageAt(p.Coverage, p.At),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getAssetVault(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
 	v, err := s.Store.GetVault(r.Context(), sac)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, codeVaultNotFound, "vault not found")
@@ -1285,13 +1290,12 @@ func (s *Server) getAssetVault(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	reports, err := s.Store.LatestReports(r.Context(), r.PathValue("sac"))
-	if err != nil {
-		s.fail(w, err)
-		return
+	balance := "0"
+	if v.ReserveBalance != nil {
+		balance = v.ReserveBalance.String()
 	}
-	covered, reason := coverage.CoverageStatus(sp, reports, minTier, s.Now(), minBps, maxAge)
-	writeJSON(w, http.StatusOK, map[string]any{"covered": covered, "reason": reason})
+	v.UpdatedAt = v.UpdatedAt.UTC()
+	writeJSON(w, http.StatusOK, vaultJSON{ReserveBalance: balance, Vault: v})
 }
 
 const reportExportPageSize = 500
@@ -1310,49 +1314,6 @@ func (s *Server) reportExport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	page, err := s.Store.ReportExportPage(r.Context(), sac, from, to, nil, reportExportPageSize)
-	to, ok := parseTimeQuery(w, r, "to", s.Now().UTC())
-	if !ok {
-		return
-	}
-	from, ok := parseTimeQuery(w, r, "from", to.Add(-24*time.Hour))
-	if !ok {
-		return
-	}
-	interval, rawInterval, ok := parseInterval(w, r)
-	if !ok {
-		return
-	}
-	if !from.Before(to) {
-		writeError(w, http.StatusBadRequest, "from must be before to")
-		return
-	}
-	if to.Sub(from)/interval+1 > maxSeriesPoints {
-		writeError(w, http.StatusBadRequest, "range has more than 1000 points; use a larger interval")
-		return
-	}
-	if !s.requireAsset(w, r, sac) {
-		return
-	}
-	supply, err := s.Store.SeriesSupply(r.Context(), sac, from, to)
-	balance := "0"
-	if v.ReserveBalance != nil {
-		balance = v.ReserveBalance.String()
-	}
-	v.UpdatedAt = v.UpdatedAt.UTC()
-	writeJSON(w, http.StatusOK, vaultJSON{ReserveBalance: balance, Vault: v})
-}
-
-func (s *Server) getIssuerToml(w http.ResponseWriter, r *http.Request) {
-	issuer := r.PathValue("issuer")
-	if !strkey.IsValidEd25519PublicKey(issuer) {
-		writeError(w, http.StatusBadRequest, codeInvalidIssuer, "issuer must be a Stellar account public key")
-		return
-	}
-	snap, err := s.Store.LatestIssuerToml(r.Context(), issuer)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, codeIssuerTomlNotFound, "issuer toml not found")
-		return
-	}
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1403,6 +1364,26 @@ func (s *Server) getIssuerToml(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) getIssuerToml(w http.ResponseWriter, r *http.Request) {
+	issuer := r.PathValue("issuer")
+	if !strkey.IsValidEd25519PublicKey(issuer) {
+		writeError(w, http.StatusBadRequest, codeInvalidIssuer, "issuer must be a Stellar account public key")
+		return
+	}
+	snap, err := s.Store.LatestIssuerToml(r.Context(), issuer)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, codeIssuerTomlNotFound, "issuer toml not found")
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	snap.FetchedAt = snap.FetchedAt.UTC()
+	w.Header().Set("Last-Modified", snap.FetchedAt.Format(http.TimeFormat))
+	writeJSON(w, http.StatusOK, snap)
+}
+
 // coverageNow answers the current coverage figure alone, for clients that poll
 // bps and do not need the asset document or the history behind it.
 func (s *Server) coverageNow(w http.ResponseWriter, r *http.Request) {
@@ -1414,7 +1395,6 @@ func (s *Server) coverageNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	supplies, err := s.Store.LatestSupplies(r.Context(), []string{sac})
-	reports, err := s.Store.SeriesReports(r.Context(), sac, from, to)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1437,35 +1417,8 @@ func (s *Server) coverageNow(w http.ResponseWriter, r *http.Request) {
 	if !res.NothingIsOwed {
 		bps := res.Bps
 		out.Bps = &bps
-	points := coverage.Series(supply, reports, minTier, from, to, interval)
-	out := seriesJSON{
-		SAC:      sac,
-		MinTier:  coverage.TierName(minTier),
-		Interval: rawInterval,
-		From:     from,
-		To:       to,
-		Points:   make([]seriesPointJSON, 0, len(points)),
-	}
-	for _, p := range points {
-		out.Points = append(out.Points, seriesPointJSON{
-			At:       p.At.UTC(),
-			Coverage: toCoverageAt(p.Coverage, p.At),
-		})
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-// @Summary List authorized reporters
-// @Description Returns all active registered reporters and their roles.
-// @Tags reporters
-// @Produce json
-// @Success 200 {object} map[string]any
-// @Router /v1/reporters [get]
-	snap.FetchedAt = snap.FetchedAt.UTC()
-	w.Header().Set("Last-Modified", snap.FetchedAt.Format(http.TimeFormat))
-	writeJSON(w, http.StatusOK, snap)
-	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
-	writeJSON(w, http.StatusOK, map[string]any{"reports": out})
 }
 
 func (s *Server) auditHistory(w http.ResponseWriter, r *http.Request) {
@@ -1509,8 +1462,8 @@ func (s *Server) auditHistory(w http.ResponseWriter, r *http.Request) {
 	}{Events: events, NextCursor: nextCursor})
 }
 
-// reporters lists every reporter in the registry, active or revoked unless the
-// active filter is supplied. tier is the strongest reserve-report tier the
+// reporters lists the registry's reporters. Revoked ones are left out unless
+// include_deleted=true or active=false asks for them. tier is the strongest reserve-report tier the
 // reporter has posted, and asset_count/report_count describe the indexed
 // evidence behind it. A registry is small, so one query reads it whole and
 // filtering, sorting and paging happen here.
@@ -1536,12 +1489,14 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	list, err := s.Store.Reporters(r.Context())
 	includeDeleted, ok := parseOptionalBool(w, r, "include_deleted", codeInvalidIncludeDeleted)
 	if !ok {
 		return
 	}
-	list, err := s.Store.Reporters(r.Context(), includeDeleted != nil && *includeDeleted)
+	// Asking for inactive reporters is asking for revoked ones, which are
+	// otherwise left out.
+	withDeleted := includeDeleted != nil && *includeDeleted || active != nil && !*active
+	list, err := s.Store.Reporters(r.Context(), withDeleted)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -1600,32 +1555,68 @@ func (s *Server) coveredAssets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	assets, err := s.Store.ListAssets(r.Context())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	sacs := make([]string, 0, len(assets))
+	for _, a := range assets {
+		sacs = append(sacs, a.SAC)
+	}
+	supplies, err := s.Store.LatestSupplies(r.Context(), sacs)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	reports, err := s.Store.LatestReportsBySAC(r.Context(), sacs)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	matched := make([]coverage.Asset, 0, len(assets))
+	for _, a := range assets {
+		if coverage.Compute(supplies[a.SAC], reports[a.SAC], minTier).Covered(s.Now(), minBps, maxAge) {
+			matched = append(matched, a)
+		}
+	}
+
+	page, next := pageOf(matched, limit, offset)
+	out := make([]assetJSON, 0, len(page))
+	for _, a := range page {
+		doc, err := s.assembleWithData(r.Context(), a, supplies[a.SAC], reports[a.SAC], minTier)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		out = append(out, doc)
+	}
+	body := map[string]any{"assets": out}
+	if next != nil {
+		body["next_offset"] = *next
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.cachedStats(r.Context())
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	matched := make([]assetJSON, 0, len(assets))
-	for _, a := range assets {
-		sp, reports, err := s.coverageInputs(r.Context(), a.SAC)
-		if err != nil {
-			s.fail(w, err)
-			return
+	var lag int64
+	if st.LastEventAt != nil {
+		if secs := int64(s.Now().Sub(*st.LastEventAt).Seconds()); secs > 0 {
+			lag = secs
 		}
-		result := coverage.Compute(sp, reports, minTier)
-		if !result.Covered(s.Now(), minBps, maxAge) {
-			continue
-		}
-		matched = append(matched, s.assembleFrom(a, minTier, sp, reports))
 	}
-
-	page, next := pageOf(matched, limit, offset)
-	body := map[string]any{"assets": page}
-	if next != nil {
-		body["next_offset"] = *next
-	}
-	writeJSON(w, http.StatusOK, body)
+	writeJSON(w, http.StatusOK, statsJSON{
+		TotalAssets:      st.TotalAssets,
+		CoveredAssets:    st.CoveredAssets,
+		TotalReporters:   st.TotalReporters,
+		ActiveReporters:  st.ActiveReporters,
+		ReportsToday:     st.ReportsToday,
+		IngestLagSeconds: lag,
+	})
 }
 
 // disputeHistory lists one asset's disputes, newest-opened first. It returns
@@ -1671,43 +1662,12 @@ func (s *Server) disputeHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-// @Summary List breaking changes per released API version
-// @Description Machine-readable changelog, newest version first, generated from CHANGELOG.yaml.
-// @ID getChangelog
-// @Tags changelog
-// @Produce json
-// @Success 200 {object} map[string]any
-// @Router /v1/changelog [get]
 func (s *Server) changelog(w http.ResponseWriter, _ *http.Request) {
 	entries := s.Changelog
 	if entries == nil {
 		entries = []changelog.Entry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"changelog": entries})
-}
-
-// @Summary Get canonical supply breakdown by hash
-// @Description Serves the canonical JSON breakdown stored for a posted supply snapshot.
-// @Tags breakdowns
-// @Produce json
-// @Param hash path string true "Hex-encoded SHA-256 hash of the breakdown JSON"
-// @Success 200 {string} string "Canonical JSON breakdown"
-// @Failure 404 {object} map[string]string
-// @Router /v1/breakdowns/{hash} [get]
-	var lag int64
-	if st.LastEventAt != nil {
-		if secs := int64(s.Now().Sub(*st.LastEventAt).Seconds()); secs > 0 {
-			lag = secs
-		}
-	}
-	writeJSON(w, http.StatusOK, statsJSON{
-		TotalAssets:      st.TotalAssets,
-		CoveredAssets:    st.CoveredAssets,
-		TotalReporters:   st.TotalReporters,
-		ActiveReporters:  st.ActiveReporters,
-		ReportsToday:     st.ReportsToday,
-		IngestLagSeconds: lag,
-	})
 }
 
 // cachedStats serves the aggregates from memory until statsCacheTTL has
@@ -1750,8 +1710,6 @@ func (s *Server) breakdown(w http.ResponseWriter, r *http.Request) {
 	// Served byte-for-byte so sha256(body) equals the on-chain hash.
 	s.writeConditional(w, r, http.StatusOK, "application/json", body)
 }
-
-// ---- webhooks -------------------------------------------------------------
 
 // @Summary Register an issuer TOML change webhook
 // @Description Register a webhook to receive notifications when issuer TOML changes. Secret is returned only once at creation.
@@ -1858,16 +1816,8 @@ func (s *Server) listWebhooks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"webhooks": out})
 }
 
-// @Summary Delete a registered webhook
-// @Description Removes a registered webhook by ID.
-// @Tags webhooks
-// @Param id path int true "Webhook ID"
-// @Success 204 "Webhook deleted"
-// @Failure 400 {object} map[string]string
-// @Failure 401 {object} map[string]string
-// @Failure 404 {object} map[string]string
-// @Failure 503 {object} map[string]string
-// @Router /v1/webhooks/{id} [delete]
+// listWebhookDLQ lists the payloads an endpoint never accepted, which
+// retryWebhookDLQ can send again, next to the failed attempts behind them.
 func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 	if !s.webhookConfigured(w) || !s.authorizeWebhookAdmin(w, r) {
 		return
@@ -1901,9 +1851,21 @@ func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	out := make([]webhookDeliveryJSON, 0, len(items))
+	attempts, err := reader.ListFailedWebhookAttempts(r.Context(), id, limit)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	out := make([]webhookDLQJSON, 0, len(items))
 	for _, item := range items {
-		out = append(out, webhookDeliveryJSON{
+		out = append(out, webhookDLQJSON{
+			ID: item.ID, Payload: json.RawMessage(item.Payload), LastError: item.LastError,
+			Attempts: item.Attempts, FailedAt: item.FailedAt.UTC(),
+		})
+	}
+	failed := make([]webhookDeliveryJSON, 0, len(attempts))
+	for _, item := range attempts {
+		failed = append(failed, webhookDeliveryJSON{
 			ID:                item.ID,
 			WebhookID:         item.WebhookID,
 			Event:             item.Event,
@@ -1913,7 +1875,7 @@ func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 			AttemptedAt:       item.AttemptedAt.UTC(),
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deliveries": out})
+	writeJSON(w, http.StatusOK, map[string]any{"deliveries": out, "failed_attempts": failed})
 }
 
 func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1946,59 +1908,22 @@ func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) listWebhookDLQ(w http.ResponseWriter, r *http.Request) {
-	if !s.webhookConfigured(w) || !s.authorizeWebhookAdmin(w, r) {
-		return
-	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id < 1 {
-		writeError(w, http.StatusBadRequest, "webhook id must be a positive integer")
-		return
-	}
-	limit, ok := parseLimit(w, r)
-	if !ok {
-		return
-	}
-	_, found, err := s.WebhookStore.GetWebhook(r.Context(), id)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	if !found {
-		writeError(w, http.StatusNotFound, "webhook not found")
-		return
-	}
-	items, err := s.WebhookStore.ListWebhookDLQ(r.Context(), id, limit)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	out := make([]webhookDLQJSON, 0, len(items))
-	for _, item := range items {
-		out = append(out, webhookDLQJSON{
-			ID: item.ID, Payload: json.RawMessage(item.Payload), LastError: item.LastError,
-			Attempts: item.Attempts, FailedAt: item.FailedAt.UTC(),
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deliveries": out})
-}
-
 func (s *Server) retryWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 	if !s.webhookConfigured(w) || !s.authorizeWebhookAdmin(w, r) {
 		return
 	}
 	webhookID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || webhookID < 1 {
-		writeError(w, http.StatusBadRequest, "webhook id must be a positive integer")
+		writeErrorMessage(w, http.StatusBadRequest, "webhook id must be a positive integer")
 		return
 	}
 	deliveryID, err := strconv.ParseInt(r.PathValue("delivery_id"), 10, 64)
 	if err != nil || deliveryID < 1 {
-		writeError(w, http.StatusBadRequest, "delivery id must be a positive integer")
+		writeErrorMessage(w, http.StatusBadRequest, "delivery id must be a positive integer")
 		return
 	}
 	if s.WebhookRetryer == nil {
-		writeError(w, http.StatusServiceUnavailable, "webhook retry is not configured")
+		writeErrorMessage(w, http.StatusServiceUnavailable, "webhook retry is not configured")
 		return
 	}
 	found, err := s.WebhookRetryer.RetryWebhookDLQ(r.Context(), webhookID, deliveryID)
@@ -2007,7 +1932,7 @@ func (s *Server) retryWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
-		writeError(w, http.StatusNotFound, "webhook DLQ entry not found")
+		writeErrorMessage(w, http.StatusNotFound, "webhook DLQ entry not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "delivered"})
@@ -2049,13 +1974,6 @@ func sameToken(token, expected string) bool {
 	return len(token) == len(expected) &&
 		subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
-
-func webhookAPIKeyHash(key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
-}
-
-// ---- coverage webhooks ----------------------------------------------------
 
 // coverageWebhookRequest is the body of POST /v1/coverage-webhooks.
 type coverageWebhookRequest struct {
@@ -2212,7 +2130,6 @@ func parseAssetLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 	n, err := strconv.Atoi(v)
 	if err != nil || n < 1 || n > 200 {
 		writeError(w, http.StatusBadRequest, codeInvalidLimit, "limit must be between 1 and 200")
-		writeErrorMessage(w, http.StatusBadRequest, "limit must be between 1 and 200")
 		return 0, false
 	}
 	return n, true
@@ -2226,7 +2143,6 @@ func parseAssetCursor(w http.ResponseWriter, r *http.Request) (*assetCursor, boo
 	raw, err := base64.RawURLEncoding.DecodeString(v)
 	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != v {
 		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		writeErrorMessage(w, http.StatusBadRequest, "invalid cursor")
 		return nil, false
 	}
 	var cursor assetCursor
@@ -2234,13 +2150,11 @@ func parseAssetCursor(w http.ResponseWriter, r *http.Request) (*assetCursor, boo
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cursor); err != nil || cursor.Version != 1 || cursor.Code == "" || cursor.Issuer == "" {
 		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		writeErrorMessage(w, http.StatusBadRequest, "invalid cursor")
 		return nil, false
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
 		writeError(w, http.StatusBadRequest, codeInvalidCursor, "invalid cursor")
-		writeErrorMessage(w, http.StatusBadRequest, "invalid cursor")
 		return nil, false
 	}
 	return &cursor, true
@@ -2304,11 +2218,7 @@ func sortAssets(assets []coverage.Asset) {
 		}
 		return assets[i].Issuer < assets[j].Issuer
 	})
-const (
-	minSeriesInterval = 5 * time.Minute
-	maxSeriesInterval = 7 * 24 * time.Hour
-	maxSeriesPoints   = 1000
-)
+}
 
 // parseTimeQuery reads a UTC RFC 3339 query parameter, falling back to def.
 func parseTimeQuery(w http.ResponseWriter, r *http.Request, name string, def time.Time) (time.Time, bool) {
@@ -2318,7 +2228,7 @@ func parseTimeQuery(w http.ResponseWriter, r *http.Request, name string, def tim
 	}
 	t, err := time.Parse(time.RFC3339, v)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, name+" must be an RFC 3339 timestamp")
+		writeErrorMessage(w, http.StatusBadRequest, name+" must be an RFC 3339 timestamp")
 		return time.Time{}, false
 	}
 	return t.UTC(), true
@@ -2346,7 +2256,7 @@ func parseInterval(w http.ResponseWriter, r *http.Request) (time.Duration, strin
 		d, err = time.ParseDuration(raw)
 	}
 	if err != nil || d < minSeriesInterval || d > maxSeriesInterval {
-		writeError(w, http.StatusBadRequest, "interval must be between 5m and 7d")
+		writeErrorMessage(w, http.StatusBadRequest, "interval must be between 5m and 7d")
 		return 0, "", false
 	}
 	return d, raw, true
@@ -2542,7 +2452,6 @@ func parseDateRange(w http.ResponseWriter, r *http.Request) (*time.Time, *time.T
 		date, err := time.Parse("2006-01-02", value)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, codeInvalidDate, name+" must be a date in YYYY-MM-DD format")
-			writeErrorMessage(w, http.StatusBadRequest, name+" must be a date in YYYY-MM-DD format")
 			return nil, false
 		}
 		date = date.UTC()
@@ -2561,10 +2470,11 @@ func parseDateRange(w http.ResponseWriter, r *http.Request) (*time.Time, *time.T
 	}
 	if from != nil && to != nil && !from.Before(*to) {
 		writeError(w, http.StatusBadRequest, codeInvalidDateRange, "from must be on or before to")
-		writeErrorMessage(w, http.StatusBadRequest, "from must be on or before to")
 		return nil, nil, false
 	}
 	return from, to, true
+}
+
 func makeAuditCursor(cursor store.AuditCursor) string {
 	payload := strconv.AppendUint(nil, uint64(cursor.Ledger), 10)
 	payload = append(payload, ':')
@@ -2585,6 +2495,12 @@ func parseAuditCursor(token string) (*store.AuditCursor, bool) {
 	return &store.AuditCursor{Ledger: uint32(ledger), ID: id}, true
 }
 
+// corsAllowHeaders and corsMaxAge are advertised on preflight responses.
+const (
+	corsAllowHeaders = "Authorization, Content-Type"
+	corsMaxAge       = "600"
+)
+
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A wildcard answer is identical for every origin, so a cache may reuse
@@ -2599,10 +2515,19 @@ func (s *Server) cors(next http.Handler) http.Handler {
 				break
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if wildcard {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else {
+			w.Header().Add("Vary", "Origin")
+			origin := r.Header.Get("Origin")
+			for _, allowed := range s.CORS {
+				if allowed == origin {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					break
+				}
+			}
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count")
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Headers", corsAllowHeaders)
@@ -2636,49 +2561,6 @@ type errorBody struct {
 	Details map[string]any `json:"details,omitempty"`
 }
 
-// Error codes are part of the API: clients match them literally, so renaming
-// one is a breaking change.
-const (
-	codeNotFound              = "not_found"
-	codeMethodNotAllowed      = "method_not_allowed"
-	codeInvalidSAC            = "invalid_sac"
-	codeAssetNotListed        = "asset_not_listed"
-	codeInvalidBreakdownHash  = "invalid_breakdown_hash"
-	codeBreakdownNotFound     = "breakdown_not_found"
-	codeCoverageNotFound      = "coverage_not_found"
-	codeInvalidMinTier        = "invalid_min_tier"
-	codeInvalidLimit          = "invalid_limit"
-	codeInvalidDate           = "invalid_date"
-	codeInvalidOffset         = "invalid_offset"
-	codeInvalidStatus         = "invalid_status"
-	codeInvalidMinBps         = "invalid_min_bps"
-	codeInvalidMaxAge         = "invalid_max_age"
-	codeInvalidCursor         = "invalid_cursor"
-	codeInvalidOffset         = "invalid_offset"
-	codeInvalidTier           = "invalid_tier"
-	codeInvalidActive         = "invalid_active"
-	codeInvalidSort           = "invalid_sort"
-	codeInvalidOrder          = "invalid_order"
-	codeInvalidBody           = "invalid_body"
-	codeInvalidCursor         = "invalid_cursor"
-	codeInvalidDateRange      = "invalid_date_range"
-	codeInvalidWebhookURL     = "invalid_webhook_url"
-	codeInvalidWebhookID      = "invalid_webhook_id"
-	codeWebhookNotFound       = "webhook_not_found"
-	codeWebhookLimitReached   = "webhook_limit_reached"
-	codeWebhookForbidden      = "webhook_forbidden"
-	codeWebhooksNotConfigured = "webhooks_not_configured"
-	codeUnauthorized          = "unauthorized"
-	codeAuthUnavailable       = "auth_unavailable"
-	codeInternal              = "internal_error"
-	codeAPIAuthNotConfigured  = "api_auth_not_configured"
-	codeDBUnavailable         = "db_unavailable"
-	codeProgressUnavailable   = "progress_unavailable"
-	codeVaultNotFound         = "vault_not_found"
-	codeInvalidIssuer         = "invalid_issuer"
-	codeIssuerTomlNotFound    = "issuer_toml_not_found"
-)
-
 // errorEnvelope rewrites the plain-text 404 and 405 that net/http's mux writes
 // for an unknown path or method, so every failure leaves this API with the same
 // JSON shape. Responses that are already JSON pass through untouched.
@@ -2689,6 +2571,10 @@ func errorEnvelope(next http.Handler) http.Handler {
 		ew.flush()
 	})
 }
+
+// Unwrap lets http.ResponseController reach the connection, which the event
+// stream needs for flushing and write deadlines.
+func (w *errorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 type errorWriter struct {
 	http.ResponseWriter
@@ -2768,6 +2654,8 @@ func writeErrorMessage(w http.ResponseWriter, status int, message string) {
 // writeErrorDetails is writeError with context identifying what was rejected.
 func writeErrorDetails(w http.ResponseWriter, status int, code, message string, details map[string]any) {
 	writeJSON(w, status, errorBody{Code: code, Message: message, Details: details})
+}
+
 // writeConditionalJSON writes v with an ETag and answers 304 Not Modified when
 // the request already holds this representation.
 func (s *Server) writeConditionalJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
@@ -2812,6 +2700,110 @@ func etagMatches(header, etag string) bool {
 	return false
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+// is_covered has no default arguments on chain, so the shortcut endpoint owns
+// its defaults: 100% backing, fresh within a day, at any report tier.
+const (
+	defaultCoveredMinBps uint32 = 10_000
+	defaultCoveredMaxAge        = 24 * time.Hour
+)
+
+const (
+	minSeriesInterval = 5 * time.Minute
+	maxSeriesInterval = 7 * 24 * time.Hour
+	maxSeriesPoints   = 1000
+)
+
+// Error codes are part of the API: clients match them literally, so renaming
+// one is a breaking change.
+const (
+	codeNotFound              = "not_found"
+	codeMethodNotAllowed      = "method_not_allowed"
+	codeInvalidSAC            = "invalid_sac"
+	codeAssetNotListed        = "asset_not_listed"
+	codeInvalidBreakdownHash  = "invalid_breakdown_hash"
+	codeBreakdownNotFound     = "breakdown_not_found"
+	codeCoverageNotFound      = "coverage_not_found"
+	codeInvalidMinTier        = "invalid_min_tier"
+	codeInvalidLimit          = "invalid_limit"
+	codeInvalidDate           = "invalid_date"
+	codeInvalidOffset         = "invalid_offset"
+	codeInvalidStatus         = "invalid_status"
+	codeInvalidMinBps         = "invalid_min_bps"
+	codeInvalidMaxAge         = "invalid_max_age"
+	codeInvalidCursor         = "invalid_cursor"
+	codeInvalidTier           = "invalid_tier"
+	codeInvalidActive         = "invalid_active"
+	codeInvalidSort           = "invalid_sort"
+	codeInvalidOrder          = "invalid_order"
+	codeInvalidBody           = "invalid_body"
+	codeInvalidDateRange      = "invalid_date_range"
+	codeInvalidWebhookURL     = "invalid_webhook_url"
+	codeInvalidWebhookID      = "invalid_webhook_id"
+	codeWebhookNotFound       = "webhook_not_found"
+	codeWebhookLimitReached   = "webhook_limit_reached"
+	codeWebhookForbidden      = "webhook_forbidden"
+	codeWebhooksNotConfigured = "webhooks_not_configured"
+	codeUnauthorized          = "unauthorized"
+	codeAuthUnavailable       = "auth_unavailable"
+	codeInternal              = "internal_error"
+	codeAPIAuthNotConfigured  = "api_auth_not_configured"
+	codeDBUnavailable         = "db_unavailable"
+	codeProgressUnavailable   = "progress_unavailable"
+	codeVaultNotFound         = "vault_not_found"
+	codeInvalidIssuer         = "invalid_issuer"
+	codeIssuerTomlNotFound    = "issuer_toml_not_found"
+	codeInvalidCovered        = "invalid_covered"
+	codeInvalidIncludeDeleted = "invalid_include_deleted"
+)
+
+func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {
+	v := r.URL.Query().Get("min_bps")
+	if v == "" {
+		return defaultCoveredMinBps, true
+	}
+	n, err := strconv.ParseUint(v, 10, 32)
+	if err != nil {
+		writeErrorDetails(w, http.StatusBadRequest, codeInvalidMinBps,
+			"min_bps must be an integer between 0 and 4294967295",
+			map[string]any{"parameter": "min_bps", "value": v})
+		return 0, false
+	}
+	return uint32(n), true
+}
+
+func parseMaxAge(w http.ResponseWriter, r *http.Request) (time.Duration, bool) {
+	v := r.URL.Query().Get("max_age")
+	if v == "" {
+		return defaultCoveredMaxAge, true
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		writeErrorDetails(w, http.StatusBadRequest, codeInvalidMaxAge,
+			"max_age must be a positive duration such as 24h",
+			map[string]any{"parameter": "max_age", "value": v})
+		return 0, false
+	}
+	return d, true
+}
+
+func parseDisputeStatus(w http.ResponseWriter, r *http.Request) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	switch v {
+	case "", "open", "resolved":
+		return v, true
+	default:
+		writeErrorDetails(w, http.StatusBadRequest, codeInvalidStatus,
+			"status must be open or resolved", map[string]any{"parameter": "status", "value": v})
+		return "", false
+	}
+}
+
+func (s *Server) authorizeWebhookAdmin(w http.ResponseWriter, r *http.Request) bool {
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if token == r.Header.Get("Authorization") || len(token) != len(s.WebhookAdminToken) ||
+		subtle.ConstantTimeCompare([]byte(token), []byte(s.WebhookAdminToken)) != 1 {
+		writeError(w, http.StatusUnauthorized, codeUnauthorized, "unauthorized")
+		return false
+	}
+	return true
 }

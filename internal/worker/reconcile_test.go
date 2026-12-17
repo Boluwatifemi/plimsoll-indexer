@@ -22,6 +22,7 @@ type readFake struct {
 	reports          map[uint32]xdr.ScVal
 	reporters        map[string]xdr.ScVal // keyed by reporter address strkey
 	reporterMetadata map[string]xdr.ScVal // keyed by reporter address strkey
+	stakes           map[string]xdr.ScVal // keyed by reporter address strkey
 	errs             map[string]error
 	reads            []string
 	readContracts    []string
@@ -56,6 +57,15 @@ func (f *readFake) Read(_ context.Context, contractID, fn string, args []xdr.ScV
 			}
 		}
 		return xdr.ScVal{Type: xdr.ScValTypeScvVoid}, nil
+	case "stake_of":
+		addr, err := soroban.AsAddress(args[0])
+		if err != nil {
+			return xdr.ScVal{}, err
+		}
+		if v, ok := f.stakes[addr]; ok {
+			return v, nil
+		}
+		return soroban.I128Val(new(big.Int))
 	case "get_reporter_metadata":
 		if len(args) > 0 {
 			addr, err := soroban.AsAddress(args[0])
@@ -82,6 +92,7 @@ type recStore struct {
 	reports        []coverage.Report
 	savedReporters []coverage.Reporter
 	inactive       []string
+	stakes         map[string]string
 	knownAddrs     []string // seeded known reporter addresses
 	reportAddrs    []string // seeded reporter addresses from reports
 	newRows        bool
@@ -129,6 +140,14 @@ func (s *recStore) MarkReporterInactive(_ context.Context, address string) (bool
 		return false, s.err
 	}
 	s.inactive = append(s.inactive, address)
+	return true, nil
+}
+
+func (s *recStore) SaveChainStake(_ context.Context, address string, stake *big.Int) (bool, error) {
+	if s.stakes == nil {
+		s.stakes = map[string]string{}
+	}
+	s.stakes[address] = stake.String()
 	return true, nil
 }
 
@@ -393,5 +412,52 @@ func TestReconcileReporterGetFailureDoesNotStopOtherWork(t *testing.T) {
 	}
 	if db.savedReporters[0].Address != otherAddr {
 		t.Errorf("unexpected reporter: %+v", db.savedReporters[0])
+	}
+}
+
+func TestReconcileReadsStakes(t *testing.T) {
+	c := &readFake{
+		supply: xdr.ScVal{Type: xdr.ScValTypeScvVoid},
+		stakes: map[string]xdr.ScVal{testPoster: must(t)(soroban.I128Val(big.NewInt(750)))},
+	}
+	db := &recStore{knownAddrs: []string{testPoster}}
+	if err := newReconciler(c, db).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.stakes[testPoster]; got != "750" {
+		t.Fatalf("stored stake = %q, want 750", got)
+	}
+}
+
+// The registry on testnet predates stakes. That leaves them unknown; it is not
+// a failure, and the rest of the pass must still run.
+func TestReconcileToleratesARegistryWithoutStakes(t *testing.T) {
+	second := "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"
+	missing := errors.New("simulate stake_of: HostError: Error(WasmVm, MissingValue)")
+	c := &readFake{supply: xdr.ScVal{Type: xdr.ScValTypeScvVoid}, errs: map[string]error{"stake_of": missing}}
+	db := &recStore{knownAddrs: []string{testPoster, second}}
+	if err := newReconciler(c, db).Run(context.Background()); err != nil {
+		t.Fatalf("an older registry failed the pass: %v", err)
+	}
+	if len(db.stakes) != 0 {
+		t.Errorf("stored stakes %v the registry never reported", db.stakes)
+	}
+	asked := 0
+	for _, fn := range c.reads {
+		if fn == "stake_of" {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Errorf("asked for stake_of %d times, want once", asked)
+	}
+	if len(db.inactive) != 2 {
+		t.Errorf("reconciled %d reporters, want both", len(db.inactive))
+	}
+
+	// Any other failure is still reported.
+	c.errs["stake_of"] = errors.New("connection refused")
+	if err := newReconciler(c, db).Run(context.Background()); err == nil {
+		t.Error("a failed stake read was swallowed")
 	}
 }

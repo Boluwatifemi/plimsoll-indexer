@@ -38,6 +38,7 @@ const (
 	maxBodyBytes  = 8 << 20 // 8 MiB
 	userAgentName = "plimsoll-indexer"
 )
+
 // ErrLedgerMoved means Horizon advanced while a supply was being read and the
 // read could not be attributed to a single ledger, so no honest label exists
 // for the balances.
@@ -46,6 +47,7 @@ var ErrLedgerMoved = errors.New("horizon ledger advanced while supply was read")
 // assetsLedgerAttempts is how many times Supply re-reads /assets when it
 // cannot pin the ledger the balances were served at.
 const assetsLedgerAttempts = 3
+
 // ErrAccountNotFound means Horizon has no account at that address. It is kept
 // apart from ErrAssetNotFound so a missing account is never mistaken for an
 // asset with no holders.
@@ -243,24 +245,17 @@ func (c *Client) assets(ctx context.Context, query, code, issuer string) (http.H
 	var page assetPage
 	hdr, err := c.getWithHeaders(ctx, "/assets?"+query, &page)
 	if err != nil {
-		return nil, assetPage{}, fmt.Errorf("horizon assets %s:%s: %w", code, issuer, err)
-		return Breakdown{}, err
-	}
-	q := url.Values{"asset_code": {code}, "asset_issuer": {issuer}}
-	var page struct {
-		Embedded struct {
-			Records []AssetRecord `json:"records"`
-		} `json:"_embedded"`
-	}
-	if err := c.get(ctx, "/assets?"+q.Encode(), &page); err != nil {
 		// Horizon answers for an asset it has no record of with an empty
 		// records list, so a 404 here says the request itself was not
-		// understood. For a supply read either way means there is no asset to
-		// report, and that is the only caller's question, so Supply decides.
+		// understood. The root tells a wrong base URL, which is a
+		// configuration problem, apart from a Horizon without the asset.
 		if errors.Is(err, errNotFound) {
-			return Breakdown{}, fmt.Errorf("horizon assets %s:%s: %w", code, issuer, ErrAssetNotFound)
+			if _, rootErr := c.LatestLedger(ctx); rootErr != nil {
+				return nil, assetPage{}, rootErr
+			}
+			return nil, assetPage{}, fmt.Errorf("horizon assets %s:%s: %w", code, issuer, ErrAssetNotFound)
 		}
-		return Breakdown{}, fmt.Errorf("horizon assets %s:%s: %w", code, issuer, err)
+		return nil, assetPage{}, fmt.Errorf("horizon assets %s:%s: %w", code, issuer, err)
 	}
 	return hdr, page, nil
 }
@@ -344,66 +339,69 @@ func ParseAmount(s string) (*big.Int, error) {
 // a bounded number of attempts and a bounded total time, and honouring
 // Retry-After when Horizon sends one. Client errors other than 429 are not
 // retried: repeating a request Horizon has rejected as wrong will not fix it.
+// A 404 is errNotFound, which each caller translates.
 func (c *Client) get(ctx context.Context, path string, out any) error {
-	deadline := time.Now().Add(retryBudget)
-	for attempt := 1; ; attempt++ {
-		retryAfter, retryable, err := c.getOnce(ctx, path, out)
-		if err == nil {
-			return nil
-		}
-		if !retryable {
-			return err
-		}
-		if attempt == maxAttempts {
-			return fmt.Errorf("%s: giving up after %d attempts: %w", path, attempt, err)
-		}
-		wait, err := backoffDelay(attempt, retryAfter)
-		if err != nil {
-			return fmt.Errorf("%s: calculate retry backoff: %w", path, err)
-		}
-		if time.Now().Add(wait).After(deadline) {
-			return fmt.Errorf("%s: retry budget of %s exhausted: %w", path, retryBudget, err)
-		}
-		if err := c.wait(ctx, wait); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-	}
-}
-
-// getOnce makes one attempt. It reports whether the failure is worth retrying
-// and, if Horizon said so, how long to wait first.
-func (c *Client) getOnce(ctx context.Context, path string, out any) (retryAfter time.Duration, retryable bool, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
-	if err != nil {
-		return 0, false, err
 	_, err := c.getWithHeaders(ctx, path, out)
 	return err
 }
 
-// getWithHeaders is get, also returning the response headers.
+// getWithHeaders is get, also returning the headers of the response that
+// succeeded.
 func (c *Client) getWithHeaders(ctx context.Context, path string, out any) (http.Header, error) {
+	deadline := time.Now().Add(retryBudget)
+	for attempt := 1; ; attempt++ {
+		hdr, retryAfter, retryable, err := c.getOnce(ctx, path, out)
+		if err == nil {
+			return hdr, nil
+		}
+		if !retryable {
+			return nil, err
+		}
+		if attempt == maxAttempts {
+			return nil, fmt.Errorf("%s: giving up after %d attempts: %w", path, attempt, err)
+		}
+		wait, backoffErr := backoffDelay(attempt, retryAfter)
+		if backoffErr != nil {
+			return nil, fmt.Errorf("%s: calculate retry backoff: %w", path, backoffErr)
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return nil, fmt.Errorf("%s: retry budget of %s exhausted: %w", path, retryBudget, err)
+		}
+		if err := c.wait(ctx, wait); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+}
+
+// getOnce makes one attempt. On success it returns the response headers. On
+// failure it reports whether trying again is worthwhile and, if Horizon said
+// so, how long to wait first.
+func (c *Client) getOnce(ctx context.Context, path string, out any) (hdr http.Header, retryAfter time.Duration, retryable bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgentName+"/"+Version)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, false, err
+		return nil, 0, false, err
 	}
 	defer resp.Body.Close()
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
-		return 0, false, decodeLimited(resp.Body, out)
+		if err := decodeLimited(resp.Body, out); err != nil {
+			return nil, 0, false, err
+		}
+		return resp.Header, 0, false, nil
 	case resp.StatusCode == http.StatusNotFound:
-		return 0, false, ErrAssetNotFound
+		return nil, 0, false, errNotFound
 	case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode >= 500:
-		return parseRetryAfter(resp.Header, time.Now()), true,
+		return nil, parseRetryAfter(resp.Header, time.Now()), true,
 			fmt.Errorf("unexpected status %d", resp.StatusCode)
 	default:
-		return 0, false, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, 0, false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 }
 
@@ -463,8 +461,6 @@ func backoffDelay(attempt int, retryAfter time.Duration) (time.Duration, error) 
 		return 0, fmt.Errorf("generate retry jitter: %w", err)
 	}
 	return half + time.Duration(jitter.Int64()), nil
-	// Jitter only spreads retries across instances; it is not a secret.
-	return half + time.Duration(rand.Int64N(int64(half)+1)) //nolint:gosec // retry jitter, not a security decision
 }
 
 // wait sleeps for d, returning early with ctx's error if the context ends.
@@ -480,18 +476,4 @@ func (c *Client) wait(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, ErrAssetNotFound
-		return errNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return nil, err
-	}
-	return resp.Header, nil
 }

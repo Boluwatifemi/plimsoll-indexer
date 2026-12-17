@@ -229,6 +229,9 @@ func TestAssetPaginationKeyset(t *testing.T) {
 	last, err := s.ListAssetsPage(ctx, 3, middle[1].Code, middle[1].Issuer)
 	if err != nil || len(last) != 0 {
 		t.Fatalf("last page = %+v, err=%v", last, err)
+	}
+}
+
 func TestAuditHistoryOrdersAndPaginatesByLedgerAndEventID(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
@@ -259,7 +262,7 @@ func TestAuditHistoryOrdersAndPaginatesByLedgerAndEventID(t *testing.T) {
 			DocURI:   "https://example.com/report",
 		},
 	}
-	if err := s.ApplyEvents(ctx, "plimsoll-events", "cursor", 100, events); err != nil {
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "cursor", 100, nil, events); err != nil {
 		t.Fatal(err)
 	}
 
@@ -481,7 +484,7 @@ func TestReporterSetPersistsDisplayNameAndPreservesMetadata(t *testing.T) {
 		t.Fatalf("apply update: %v", err)
 	}
 
-	reporters, err := s.Reporters(ctx)
+	reporters, err := s.Reporters(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +510,7 @@ func TestReporterSetPersistsDisplayNameAndPreservesMetadata(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("clear reporter state metadata: %v", err)
 	}
-	reporters, err = s.Reporters(ctx)
+	reporters, err = s.Reporters(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,13 +531,26 @@ func TestReporterMetadataEventKeepsAddressForReconciliation(t *testing.T) {
 	if err := s.ApplyEvents(ctx, "plimsoll-events", "cursor-metadata-only", 100, nil, []any{event}); err != nil {
 		t.Fatal(err)
 	}
-	reporters, err := s.Reporters(ctx)
+	reporters, err := s.Reporters(ctx, false)
 	if err != nil || len(reporters) != 0 {
 		t.Fatalf("metadata-only event exposed an incomplete reporter: %+v, %v", reporters, err)
 	}
 	addresses, err := s.AllReporterAddresses(ctx)
 	if err != nil || len(addresses) != 1 || addresses[0] != event.Reporter {
 		t.Fatalf("metadata-only event lost its reporter address: %v, %v", addresses, err)
+	}
+}
+
+// A payload that exhausted its retries is kept in the endpoint's dead-letter
+// queue until it is redelivered or the endpoint is deleted.
+func TestWebhookDLQLifecycle(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	const owner = "owner-key-hash"
+	created, err := s.CreateWebhook(ctx, "https://receiver.example/hook", "sha256-hash", []byte{1, 2, 3}, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, found, err := s.GetWebhook(ctx, created.ID)
 	if err != nil || !found || got.ID != created.ID {
 		t.Fatalf("get webhook = %+v, found=%v, err=%v", got, found, err)
@@ -561,17 +577,12 @@ func TestReporterMetadataEventKeepsAddressForReconciliation(t *testing.T) {
 	if err != nil || dlq[0].Attempts != 8 || dlq[0].LastError != "still unavailable" {
 		t.Fatalf("updated webhook DLQ = %+v, %v", dlq, err)
 	}
-	deleted, err := s.DeleteWebhook(ctx, created.ID)
-	if err != nil || !deleted {
-		t.Fatalf("delete webhook: deleted=%v err=%v", deleted, err)
+	if err := s.DeleteWebhook(ctx, created.ID, owner, false); err != nil {
+		t.Fatalf("delete webhook: %v", err)
 	}
 	dlq, err = s.ListWebhookDLQ(ctx, created.ID, 10)
 	if err != nil || len(dlq) != 0 {
 		t.Fatalf("webhook deletion left DLQ entries %+v, err=%v", dlq, err)
-	}
-	deleted, err = s.DeleteWebhook(ctx, created.ID)
-	if err != nil || deleted {
-		t.Fatalf("delete missing webhook: deleted=%v err=%v", deleted, err)
 	}
 }
 
@@ -580,7 +591,7 @@ func TestWebhookDeliveryLatencyPersistence(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
-	created, err := s.CreateWebhook(ctx, "https://receiver.example/hook", "sha256-hash", []byte{1, 2, 3})
+	created, err := s.CreateWebhook(ctx, "https://receiver.example/hook", "sha256-hash", []byte{1, 2, 3}, "owner-key-hash")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,30 +603,30 @@ func TestWebhookDeliveryLatencyPersistence(t *testing.T) {
 		t.Fatalf("GetWebhook(missing) found=%v err=%v", found, err)
 	}
 
-	if err := s.RecordWebhookDelivery(ctx, WebhookDelivery{
+	if err := s.RecordWebhookAttempt(ctx, WebhookDelivery{
 		WebhookID: created.ID, Event: "issuer_toml_changed", StatusCode: 204,
 		DeliveryLatencyMS: 12, AttemptedAt: at,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordWebhookDelivery(ctx, WebhookDelivery{
+	if err := s.RecordWebhookAttempt(ctx, WebhookDelivery{
 		WebhookID: created.ID, Event: "issuer_toml_changed", StatusCode: 503,
 		Error: "webhook returned status 503", DeliveryLatencyMS: 912, AttemptedAt: at.Add(time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	dlq, err := s.ListWebhookDLQ(ctx, created.ID, 100)
+	failed, err := s.ListFailedWebhookAttempts(ctx, created.ID, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dlq) != 1 {
-		t.Fatalf("DLQ has %d entries, want only the failed attempt", len(dlq))
+	if len(failed) != 1 {
+		t.Fatalf("log has %d entries, want only the failed attempt", len(failed))
 	}
-	if dlq[0].WebhookID != created.ID || dlq[0].StatusCode != 503 ||
-		dlq[0].Error != "webhook returned status 503" || dlq[0].DeliveryLatencyMS != 912 ||
-		!dlq[0].AttemptedAt.Equal(at.Add(time.Minute)) {
-		t.Fatalf("DLQ entry = %+v", dlq[0])
+	if failed[0].WebhookID != created.ID || failed[0].StatusCode != 503 ||
+		failed[0].Error != "webhook returned status 503" || failed[0].DeliveryLatencyMS != 912 ||
+		!failed[0].AttemptedAt.Equal(at.Add(time.Minute)) {
+		t.Fatalf("attempt = %+v", failed[0])
 	}
 }
 
@@ -712,6 +723,9 @@ func TestDisputesByAssetAndStatus(t *testing.T) {
 	page, err := s.Disputes(ctx, "CSAC", "", 1, 1)
 	if err != nil || len(page) != 1 || page[0].Status != "resolved" {
 		t.Fatalf("second page = %+v, %v; want the resolved dispute", page, err)
+	}
+}
+
 func TestBackfillCannotRegressReporterState(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
@@ -720,7 +734,7 @@ func TestBackfillCannotRegressReporterState(t *testing.T) {
 	newerID := (protocol.Cursor{Ledger: 200, Tx: 3}).String()
 	olderSameLedgerID := (protocol.Cursor{Ledger: 200, Tx: 2}).String()
 
-	if err := s.ApplyEvents(ctx, "plimsoll-events", newerID, 200, []any{
+	if err := s.ApplyEvents(ctx, "plimsoll-events", newerID, 200, nil, []any{
 		soroban.ReporterSet{
 			Meta:     soroban.Meta{ID: newerID, Ledger: 200, ClosedAt: at},
 			Reporter: reporter, Role: 2, Name: "newer",
@@ -728,7 +742,7 @@ func TestBackfillCannotRegressReporterState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyEvents(ctx, "plimsoll-backfill", olderSameLedgerID, 200, []any{
+	if err := s.ApplyEvents(ctx, "plimsoll-backfill", olderSameLedgerID, 200, nil, []any{
 		soroban.ReporterSet{
 			Meta:     soroban.Meta{ID: olderSameLedgerID, Ledger: 200, ClosedAt: at},
 			Reporter: reporter, Role: 1, Name: "older",
@@ -752,6 +766,9 @@ func TestBackfillCannotRegressReporterState(t *testing.T) {
 	}
 	if role != 2 || name != "newer" || !active || eventID != newerID {
 		t.Fatalf("reporter state = role %d name %q active %v event %q", role, name, active, eventID)
+	}
+}
+
 func TestHistoryCounts(t *testing.T) {
 	s, url := openStore(t)
 	ctx := context.Background()
@@ -904,6 +921,9 @@ func TestLatestSuppliesAndReportsBySAC(t *testing.T) {
 	}
 	if len(bySAC["CSAC2"]) != 1 {
 		t.Fatalf("CSAC2 reports = %+v", bySAC["CSAC2"])
+	}
+}
+
 func TestSeriesInputsIncludeStateBeforeWindow(t *testing.T) {
 	s, url := openStore(t)
 	ctx := context.Background()
@@ -987,6 +1007,9 @@ func TestSeriesInputsIncludeStateBeforeWindow(t *testing.T) {
 	}
 	if len(reps) != 2 || byTier[1].Amount.Int64() != 120 || byTier[2].Amount.Int64() != 150 {
 		t.Fatalf("best reports at %v = %+v", at, reps)
+	}
+}
+
 func TestVaultPersistence(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
@@ -1076,9 +1099,9 @@ func TestReportersAggregateTiersAndCounts(t *testing.T) {
 	ctx := context.Background()
 	expires := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	execSQL(t, url, `
-		INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at, reputation_score, expires_at)
-		VALUES ($1, $2, 'Auditor', true, 10, now(), 42, $3),
-		       ($4, $5, 'Revoked', false, 11, now(), NULL, NULL)`,
+		INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at, deleted_at, reputation_score, expires_at)
+		VALUES ($1, $2, 'Auditor', true, 10, now(), NULL, 42, $3),
+		       ($4, $5, 'Revoked', false, 11, now(), now(), NULL, NULL)`,
 		"GAUD", int16(coverage.RoleAuditor), expires,
 		"GREVOKED", int16(coverage.RoleTranscriber))
 	execSQL(t, url, `
@@ -1088,7 +1111,7 @@ func TestReportersAggregateTiersAndCounts(t *testing.T) {
 		       ('rr-2', 'CSAC2', 3, 10, now(), 'GAUD', 'h', 'https://x', 10, now(), 'tx-2'),
 		       ('rr-3', 'CSAC2', 2, 10, now(), 'GAUD', 'h', 'https://x', 10, now(), 'tx-3')`)
 
-	list, err := s.Reporters(ctx)
+	list, err := s.Reporters(ctx, true)
 	if err != nil {
 		t.Fatal(err)
 	}

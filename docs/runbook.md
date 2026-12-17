@@ -115,8 +115,10 @@ Containers: `docker compose up --build` (Postgres on host port 54329, indexer on
 Pending schema migrations (`internal/store/migrations/`) are applied on start,
 under an advisory lock, so deploying a new version needs no separate migration
 step and several instances can start at once. `schema_migrations` records the
-version each database is at. Stop with `SIGINT` or
-`SIGTERM`; the HTTP server drains for up to 10 seconds.
+version each database is at. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
+jobs in flight get up to `SHUTDOWN_TIMEOUT` (30s) to end. A supply post in
+flight is cancelled rather than finished, so on an instance that posts follow
+[Drain and restart the supply poster](runbook-poster-drain.md).
 
 ## Health checks
 
@@ -164,6 +166,7 @@ Logs are JSON (`log/slog`). Key messages:
 | Level | Message | Meaning and action |
 | --- | --- | --- |
 | error | `job failed` (`job`, `err`) | A tick failed; it will retry. Persistent failures need the `err` investigated. |
+| error | `shutdown deadline reached with jobs still running` (`running_jobs`) | These jobs did not end within `SHUTDOWN_TIMEOUT`. If `poster` is listed, check for an [interrupted post](runbook-poster-drain.md#3-check-for-an-interrupted-post). |
 | error | `horizons disagree about supply` | The two Horizons reported different totals for the same ledger. The post is refused. Do not override: find out which Horizon is wrong. |
 | warn | `supply cross-check unavailable` | `HORIZON_CHECK_URL` is down. Posting continues unchecked. |
 | warn | `supply not cross-checked: horizons are at different ledgers` | Ledger skew after a retry. Posting continues. Frequent occurrences mean the two Horizons lag each other. |
@@ -177,7 +180,6 @@ Logs are JSON (`log/slog`). Key messages:
 | warn | `recovered a supply snapshot / reserve report from contract state...` | The reconciler filled a gap. Rows are marked `"source": "chain"` with no `tx_hash`. |
 | info | `coverage below webhook threshold` (`webhook_id`, `sac`, `bps`, `min_bps`) | A registered alert fired. |
 | warn | `webhook delivery failed` (`webhook_id`, `delivery_id`, `status`, `retry_at`) | Delivery will be retried with backoff, at most five attempts in total. |
-| info | `supply posting disabled (SUPPLY_POSTER_SECRET not set)` | Expected on read-only instances. |
 | info | `supply posting disabled (no poster secret configured)` | Expected on read-only instances. |
 | info | `secrets loaded` (`provider`) | Credentials were read from `ssm` or `gcp`. The values themselves are never logged. |
 | info | `supply cross-check disabled (HORIZON_CHECK_URL not set)` | The poster signs on one Horizon's word. |
@@ -195,7 +197,8 @@ posting enabled` with the poster address. An invalid seed stops startup with
 `SUPPLY_POSTER_SECRET is not a valid secret seed`.
 
 **Rotate the poster key.** Register the new account as `SupplyPoster`, set the
-new secret, restart, confirm a post succeeds, then revoke the old reporter.
+new secret, [drain and restart](runbook-poster-drain.md), confirm a post
+succeeds, then revoke the old reporter.
 
 **Rebuild a materialized view.** Ingestion refreshes `latest_coverage` after
 every batch. If rows were changed outside ingestion (a manual fix, a restore),

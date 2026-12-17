@@ -20,18 +20,21 @@ deployments do).
 
 ## End-to-end test
 
-`internal/e2e` runs the standalone network preset and the event ingester
-against a local Stellar network (`stellar/quickstart --local` in Docker). It is
-skipped unless `PLIMSOLL_E2E=1`, so `go test ./...` and CI never need Docker:
+`internal/e2e` runs against a local Stellar network (`stellar/quickstart --local`
+in Docker). `TestSmoke` builds the indexer, starts it on an empty Postgres,
+submits a transaction, checks that its event is ingested and stored, and stops
+the process with `SIGTERM`. CI runs it on every pull request as the `smoke` job.
+It is skipped unless `PLIMSOLL_E2E=1`, so `go test ./...` never needs Docker:
 
 ```bash
 PLIMSOLL_E2E=1 go test ./internal/e2e/ -v -timeout 10m
 ```
 
 It needs Docker and port 8000 free, and removes its container afterwards.
-`PLIMSOLL_E2E_IMAGE` overrides the image. The Plimsoll contracts are not
-deployed to that network, so it covers connectivity, the preset defaults and
-the ingest loop, not decoding of contract events.
+`PLIMSOLL_E2E_IMAGE` overrides the image; CI pins one by digest in
+`.github/workflows/ci.yml`. The Plimsoll contracts are not deployed to that
+network, so a Stellar Asset Contract supplies the events. That covers the path
+from a signed transaction to `raw_events`, not decoding of Plimsoll events.
 
 ## Weekly testnet integration
 

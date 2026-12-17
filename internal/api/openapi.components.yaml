@@ -6,6 +6,16 @@ securitySchemes:
   WebhookAdminAuth:
     type: http
     scheme: bearer
+    description: Configured administrator bearer token.
+  WebhookOwnerAuth:
+    type: http
+    scheme: bearer
+    description: One of the configured owner API keys; can create, list and delete its own webhooks.
+headers:
+  ETag:
+    description: Hash of the response body; send it back in If-None-Match.
+    schema:
+      type: string
 parameters:
   SAC:
     name: sac
@@ -74,11 +84,31 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'
   Unauthorized:
     description: Missing or invalid administrator token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
   WebhooksNotConfigured:
     description: Webhook management is not configured
-  OpsNotConfigured:
-    description: Operations endpoints are disabled because WEBHOOK_ADMIN_TOKEN is not set
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  NotModified:
+    description: The representation named by If-None-Match is still current. No response body.
 schemas:
+  BuildInfo:
+    type: object
+    properties:
+      version:
+        type: string
+        example: "v0.1.0"
+      commit:
+        type: string
+      go:
+        type: string
+        example: "go1.27.0"
+    required: [version, commit, go]
   NetworkInfo:
     type: object
     properties:
@@ -125,13 +155,13 @@ schemas:
       tx_hash:
         type: string
         example: "tx123..."
-      source:
-        type: string
-        enum: [event, chain]
+      protocol_version:
+        type: [string, "null"]
+        example: "1.2.0"
         description: >
-          event for a figure decoded from a contract event, which carries the
-          transaction that produced it; chain for one recovered from contract
-          state after an ingestion gap, where tx_hash is empty.
+          Semver of the Plimsoll protocol the event was written under. null when
+          the contract did not send one, or the row was read back from contract
+          state.
     required:
       - amount
       - ledger
@@ -139,6 +169,7 @@ schemas:
       - breakdown_hash
       - poster
       - tx_hash
+      - protocol_version
   Report:
     type: object
     properties:
@@ -169,13 +200,17 @@ schemas:
       tx_hash:
         type: string
         example: "tx456..."
-      source:
-        type: string
-        enum: [event, chain]
       doc_check:
-        type: string
-        enum: [match, mismatch, unreachable]
-        description: Result of the last document hash verification; absent until checked.
+        type: [string, "null"]
+        description: "Document hash check result, or null if not yet checked."
+        enum: [match, mismatch, unreachable, null]
+      protocol_version:
+        type: [string, "null"]
+        example: "1.2.0"
+        description: >
+          Semver of the Plimsoll protocol the event was written under. null when
+          the contract did not send one, or the row was read back from contract
+          state.
     required:
       - tier
       - amount
@@ -185,6 +220,8 @@ schemas:
       - doc_hash
       - doc_uri
       - tx_hash
+      - doc_check
+      - protocol_version
   Coverage:
     type: object
     properties:
@@ -227,6 +264,8 @@ schemas:
         type: string
         example: "https://x"
     required:
+      - bps
+      - ratio
       - tier
       - supply
       - reserves
@@ -237,6 +276,67 @@ schemas:
       - supply_age_seconds
       - reporter
       - doc_uri
+  CoverageNow:
+    type: object
+    description: >-
+      The current coverage figure alone: which live report the contract
+      selects, and the bps that report gives against the latest supply.
+    properties:
+      bps:
+        type: [integer, "null"]
+        description: Current basis points, or null when nothing is owed (zero supply).
+        example: 10200
+      tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+        example: "issuer_signed"
+      as_of:
+        type: string
+        format: date-time
+        example: "2026-10-05T10:00:00Z"
+      reporter:
+        type: string
+        example: "GISS..."
+    required:
+      - bps
+      - tier
+      - as_of
+      - reporter
+  CoveragePoint:
+    type: object
+    properties:
+      at:
+        type: string
+        format: date-time
+        example: "2026-11-25T12:00:00Z"
+      coverage:
+        oneOf:
+          - $ref: '#/components/schemas/Coverage'
+          - type: "null"
+    required: [at, coverage]
+  CoverageSeries:
+    type: object
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      min_tier:
+        type: string
+        example: "transcribed"
+      interval:
+        type: string
+        example: "1h"
+      from:
+        type: string
+        format: date-time
+      to:
+        type: string
+        format: date-time
+      points:
+        type: array
+        items:
+          $ref: '#/components/schemas/CoveragePoint'
+    required: [sac, min_tier, interval, from, to, points]
   Asset:
     type: object
     properties:
@@ -258,6 +358,24 @@ schemas:
         example: "2026-10-01T00:00:00Z"
       toml:
         type: [object, "null"]
+        description: >-
+          The issuer's SEP-1 data. When the asset's stellar.toml lists
+          `attestation_of_reserve`, the object also carries
+          `attestation_hash` (SHA-256 of the document, lower-case hex),
+          `attestation_first_seen_at` (when that version was first observed)
+          and, once an earlier document has been replaced,
+          `attestation_changed_at`.
+        properties:
+          attestation_hash:
+            type: string
+            example: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+          attestation_first_seen_at:
+            type: string
+            format: date-time
+            example: "2026-10-01T09:00:00Z"
+          attestation_changed_at:
+            type: [string, "null"]
+            format: date-time
       toml_checked_at:
         type: [string, "null"]
         format: date-time
@@ -281,28 +399,407 @@ schemas:
       - issuer
       - listed_ledger
       - listed_at
+      - toml
+      - toml_checked_at
+      - toml_error
+      - supply
       - reports
+      - coverage
+  AuditEvent:
+    type: object
+    properties:
+      type:
+        type: string
+        enum: [asset_listed, supply_posted, report_posted]
+      actor:
+        type: string
+      ledger:
+        type: integer
+      timestamp:
+        type: string
+        format: date-time
+    required: [type, actor, ledger, timestamp]
+  CredibilityWeights:
+    type: object
+    properties:
+      sac:
+        type: string
+      min_tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      total_stake:
+        type: string
+        description: Sum of the known stakes listed, in the registry's smallest unit.
+        example: "400"
+      reporters:
+        type: array
+        items:
+          $ref: '#/components/schemas/CredibilityWeight'
+    required: [sac, min_tier, total_stake, reporters]
+  CredibilityWeight:
+    type: object
+    properties:
+      reporter:
+        type: string
+        example: "GAUD..."
+      name:
+        type: [string, "null"]
+        example: "Acme"
+      tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+        description: Strongest tier the reporter has reported at for this asset.
+      report_count:
+        type: integer
+        example: 3
+      last_report_as_of:
+        type: string
+        format: date-time
+      stake:
+        type: [string, "null"]
+        description: Stake tracked by the registry, in its smallest unit; null when not known.
+        example: "300"
+      weight_bps:
+        type: [integer, "null"]
+        description: >
+          stake over total_stake in basis points, rounded down, so the shares can
+          add up to slightly under 10000. null when the stake is not known or
+          total_stake is zero.
+        example: 7500
+    required: [reporter, name, tier, report_count, last_report_as_of, stake, weight_bps]
+  Dispute:
+    type: object
+    properties:
+      reporter:
+        type: string
+        description: Account that signed the disputed reserve report.
+        example: "GISS..."
+      disputer:
+        type: string
+        description: Watcher that opened the dispute.
+        example: "GWATCH..."
+      status:
+        type: string
+        enum: [open, resolved]
+      resolution:
+        type: string
+        description: Outcome recorded when the dispute was resolved; empty while open.
+        example: "upheld"
+      report_as_of:
+        type: string
+        format: date-time
+        description: as_of timestamp of the disputed report.
+      hold_until_ledger:
+        type: integer
+        description: First ledger at which the hold period has elapsed.
+      opened_ledger:
+        type: integer
+      opened_at:
+        type: string
+        format: date-time
+      resolved_ledger:
+        type: integer
+        description: Ledger the dispute was resolved in; absent while open.
+      resolved_at:
+        type: string
+        format: date-time
+        description: When the dispute was resolved; absent while open.
+      tx_hash:
+        type: string
+        description: Transaction that opened or last changed the dispute.
+    required:
+      - reporter
+      - disputer
+      - status
+      - report_as_of
+      - opened_ledger
+      - opened_at
+  Vault:
+    type: object
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      vault_address:
+        type: string
+        example: "CC3SUECAJSAC4PBV4QLUII7X5Y4WNVL5YGTBAQ4CHCAH6R3QLRYJUZHQ"
+      reserve_balance:
+        type: string
+        example: "10000000000"
+      threshold_bps:
+        type: integer
+        example: 10000
+      updated_at:
+        type: string
+        format: date-time
+        example: "2026-10-05T12:00:00Z"
+    required:
+      - sac
+      - vault_address
+      - reserve_balance
+      - threshold_bps
+      - updated_at
+  IssuerTomlSnapshot:
+    type: object
+    properties:
+      issuer:
+        type: string
+        example: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4"
+      home_domain:
+        type: string
+        example: "example.money"
+      sha256_hash:
+        type: string
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      content:
+        type: string
+        example: "VERSION = \"2.7.0\"\n"
+      fetched_at:
+        type: string
+        format: date-time
+        example: "2026-11-24T15:00:00Z"
+    required:
+      - issuer
+      - home_domain
+      - sha256_hash
+      - content
+      - fetched_at
+  Issuer:
+    type: object
+    properties:
+      issuer:
+        type: string
+        example: "GISS..."
+      asset_count:
+        type: integer
+        example: 2
+      covered:
+        type: boolean
+        description: True when every listed asset has live coverage at 100% or more
+      assets:
+        type: array
+        items:
+          $ref: '#/components/schemas/IssuerAsset'
+    required:
+      - issuer
+      - asset_count
+      - covered
+      - assets
+  IssuerAsset:
+    type: object
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      code:
+        type: string
+        example: "PUSD"
+      listed_at:
+        type: string
+        format: date-time
+        example: "2026-10-01T00:00:00Z"
+      coverage:
+        oneOf:
+          - $ref: '#/components/schemas/IssuerCoverage'
+          - type: "null"
+    required:
+      - sac
+      - code
+      - listed_at
+      - coverage
+  IssuerCoverage:
+    type: object
+    properties:
+      bps:
+        type: [integer, "null"]
+        description: Null when nothing is owed (zero supply)
+        example: 10200
+      tier:
+        type: string
+        example: "issuer_signed"
+      as_of:
+        type: string
+        format: date-time
+        example: "2026-10-01T00:00:00Z"
+      reporter:
+        type: string
+        example: "GREP..."
+      covered:
+        type: boolean
+        description: True when bps is 10000 or more, or when nothing is owed
+    required:
+      - bps
+      - tier
+      - as_of
+      - reporter
+      - covered
   Reporter:
     type: object
     properties:
       role:
         type: string
-        example: "auditor"
+        enum:
+        - auditor
+        - transcriber
+        - supply_poster
+        - unknown
+        example: auditor
       address:
         type: string
-        example: "GAUD..."
+        example: GAUD...
       name:
         type: string
-        example: "Acme"
+        example: Acme
+      display_name:
+        type: string
+        example: Acme Inc.
+      website_uri:
+        type:
+        - string
+        - 'null'
+        format: uri
+        example: https://acme.example
+      contact_hash:
+        type:
+        - string
+        - 'null'
+        description: Hash of the reporter's contact details.
+        example: sha256:...
       updated_at:
         type: string
         format: date-time
-        example: "2026-10-01T00:00:00Z"
+        example: '2026-10-01T00:00:00Z'
+      active:
+        type: boolean
+        description: False once the registry has revoked the reporter.
+        example: true
+      tier:
+        type:
+        - string
+        - 'null'
+        enum:
+        - transcribed
+        - issuer_signed
+        - auditor_signed
+        - null
+        description: 'Strongest reserve-report tier this reporter has posted; null when they have never posted a report.
+  
+          '
+      asset_count:
+        type: integer
+        description: Distinct assets the reporter has posted a reserve report for.
+        example: 2
+      report_count:
+        type: integer
+        description: Reserve reports the reporter has posted.
+        example: 3
+      reputation_score:
+        type:
+        - integer
+        - 'null'
+        description: 'On-chain registry score. Null until the registry exposes one (plimsoll-contracts#72); the indexer does not invent a score.
+  
+          '
+      expires_at:
+        type:
+        - string
+        - 'null'
+        format: date-time
+        description: 'Registry expiry. Null when the registry has no expiry for this reporter or does not expose one yet (plimsoll-contracts#92).
+  
+          '
     required:
-      - role
-      - address
-      - name
-      - updated_at
+    - role
+    - address
+    - name
+    - display_name
+    - website_uri
+    - contact_hash
+    - updated_at
+    - active
+    - tier
+    - asset_count
+    - report_count
+    - reputation_score
+    - expires_at
+  Stats:
+    type: object
+    description: Aggregate counts over the indexed data.
+    properties:
+      totalAssets:
+        type: integer
+        format: int64
+        description: Assets listed on the coverage ledger.
+        example: 12
+      coveredAssets:
+        type: integer
+        format: int64
+        description: >-
+          Assets with a supply snapshot and at least one reserve report, so
+          coverage can be computed for them.
+        example: 9
+      totalReporters:
+        type: integer
+        format: int64
+        description: Reporters ever registered, revoked ones included.
+        example: 5
+      activeReporters:
+        type: integer
+        format: int64
+        description: Reporters currently holding a role.
+        example: 3
+      reportsToday:
+        type: integer
+        format: int64
+        description: Reserve reports posted since 00:00 UTC today.
+        example: 7
+      ingestLagSeconds:
+        type: integer
+        format: int64
+        description: >-
+          Seconds since the last contract event was written; 0 when no event
+          has been ingested yet or the last event is dated in the future.
+        example: 42
+    required:
+      - totalAssets
+      - coveredAssets
+      - totalReporters
+      - activeReporters
+      - reportsToday
+      - ingestLagSeconds
+  ChangelogEntry:
+    type: object
+    properties:
+      version:
+        type: string
+        example: "1.2.0"
+      date:
+        type: string
+        format: date
+        example: "2026-12-01"
+      changes:
+        type: array
+        description: Breaking changes introduced in this version; empty when there were none.
+        items:
+          $ref: '#/components/schemas/ChangelogChange'
+    required:
+      - version
+      - date
+      - changes
+  ChangelogChange:
+    type: object
+    properties:
+      kind:
+        type: string
+        description: 'What broke: removed_field, renamed_endpoint, new_required_param, and similarly named breakages.'
+        example: "removed_field"
+      detail:
+        type: string
+        description: What a client must change.
+        example: "coverage.ratio was removed; compute it from bps."
+    required:
+      - kind
+      - detail
   Webhook:
     type: object
     properties:
@@ -314,7 +811,34 @@ schemas:
       created_at:
         type: string
         format: date-time
-    required: [id, url, created_at]
+      delivery:
+        $ref: '#/components/schemas/WebhookDeliveryState'
+    required: [id, url, created_at, delivery]
+  WebhookDeliveryState:
+    type: object
+    description: Delivery state for one endpoint. Events fan out to every endpoint, so each succeeds or fails on its own.
+    properties:
+      deliveries:
+        type: integer
+        description: Total delivery attempts recorded for this endpoint.
+        example: 12
+      failures:
+        type: integer
+        description: Attempts that did not receive a 2xx response.
+        example: 1
+      last_at:
+        type: [string, "null"]
+        format: date-time
+        example: "2026-11-26T09:00:00Z"
+      last_status:
+        type: string
+        enum: [delivered, failed]
+        example: failed
+      last_error:
+        type: string
+        description: Why the last attempt failed; omitted after a success.
+        example: webhook returned status 500
+    required: [deliveries, failures, last_at]
   CreatedWebhook:
     allOf:
       - $ref: '#/components/schemas/Webhook'
@@ -324,109 +848,130 @@ schemas:
             type: string
             description: Returned once; store it securely.
         required: [secret]
-  ErrorResponse:
+  WebhookDelivery:
     type: object
     properties:
+      id:
+        type: integer
+      webhook_id:
+        type: integer
+      event:
+        type: string
+        example: issuer_toml_changed
+      status_code:
+        type: integer
+        description: HTTP status returned by the destination, or 0 when no response arrived.
       error:
         type: string
-        example: "asset not listed"
+      delivery_latency_ms:
+        type: integer
+        description: |
+          Milliseconds from sending the request to receiving the complete
+          response, so slow upstream endpoints are visible next to failures.
+        minimum: 0
+        example: 912
+      attempted_at:
+        type: string
+        format: date-time
+    required: [id, webhook_id, event, status_code, error, delivery_latency_ms, attempted_at]
+  CoverageWebhookRequest:
+    type: object
+    properties:
+      url:
+        type: string
+        format: uri
+        example: "https://integrator.example/plimsoll"
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      min_bps:
+        type: integer
+        minimum: 1
+        maximum: 10000
+        example: 9500
+      min_tier:
+        type: integer
+        enum: [1, 2, 3]
+        example: 2
     required:
-      - error
-  BannedReporter:
+      - url
+      - sac
+      - min_bps
+      - min_tier
+  CoverageWebhook:
     type: object
     properties:
-      address:
-        type: string
-        example: "GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4"
-      reason:
-        type: string
-      banned_ledger:
+      id:
         type: integer
-      banned_at:
+        example: 1
+      url:
+        type: string
+        format: uri
+      sac:
+        type: string
+      min_bps:
+        type: integer
+      min_tier:
+        type: integer
+      created_at:
         type: string
         format: date-time
-      tx_hash:
-        type: string
-    required: [address, reason, banned_ledger, banned_at, tx_hash]
-  Delegation:
+    required:
+      - id
+      - url
+      - sac
+      - min_bps
+      - min_tier
+      - created_at
+  ErrorResponse:
     type: object
+    description: |
+      Body of every 4xx and 5xx response, including the 404 and 405 the
+      router writes for an unknown path or method.
     properties:
-      reporter:
+      code:
         type: string
-      delegate:
+        description: |
+          Machine-readable error identifier. Match on this value, not on
+          `message`. Handlers use: not_found, invalid_sac,
+          asset_not_listed, invalid_breakdown_hash, breakdown_not_found,
+          coverage_not_found, invalid_min_tier, invalid_limit, invalid_body,
+          invalid_webhook_url, invalid_webhook_id, webhook_not_found,
+          webhook_forbidden,
+          webhooks_not_configured, unauthorized, internal_error,
+          db_unavailable and progress_unavailable. The router uses
+          not_found, method_not_allowed and internal_error.
+        example: asset_not_listed
+      message:
         type: string
-      set_ledger:
+        description: Human-readable explanation for logs and debugging.
+        example: asset not listed
+      details:
+        type: object
+        additionalProperties: true
+        description: |
+          Optional context identifying what was rejected, such as the
+          offending query parameter and its value. Omitted when there is
+          nothing to add.
+        example:
+          parameter: min_tier
+          value: "9"
+    required:
+      - code
+      - message
+  WebhookDLQ:
+    type: object
+    description: A payload that exhausted its retries.
+    properties:
+      id:
         type: integer
-      set_at:
+      payload:
+        type: object
+      last_error:
+        type: string
+      attempts:
+        type: integer
+      failed_at:
         type: string
         format: date-time
-      set_tx_hash:
-        type: string
-      active:
-        type: boolean
-      ended_ledger:
-        type: [integer, 'null']
-      ended_at:
-        type: [string, 'null']
-        format: date-time
-      ended_tx_hash:
-        type: [string, 'null']
-      end_reason:
-        type: [string, 'null']
-        enum: [revoked, replaced, null]
-    required: [reporter, delegate, set_ledger, set_at, set_tx_hash, active,
-               ended_ledger, ended_at, ended_tx_hash, end_reason]
-  ReporterDelegation:
-    type: object
-    properties:
-      address:
-        type: string
-      delegate:
-        oneOf:
-          - $ref: '#/components/schemas/Delegation'
-          - type: 'null'
-      delegators:
-        type: array
-        items:
-          $ref: '#/components/schemas/Delegation'
-      history:
-        type: array
-        items:
-          $ref: '#/components/schemas/Delegation'
-      history_total:
-        type: integer
-    required: [address, delegate, delegators, history, history_total]
-  ViewRefresh:
-    type: object
-    properties:
-      view:
-        type: string
-        example: latest_coverage
-      concurrently:
-        type: boolean
-      trigger:
-        type: string
-        example: api
-      started_at:
-        type: string
-        format: date-time
-      duration_ms:
-        type: integer
-    required: [view, concurrently, trigger, started_at, duration_ms]
-  MaterializedView:
-    type: object
-    properties:
-      name:
-        type: string
-        example: latest_coverage
-      populated:
-        type: boolean
-      concurrent_refresh_supported:
-        type: boolean
-      size_bytes:
-        type: integer
-      last_refresh:
-        oneOf:
-          - $ref: '#/components/schemas/ViewRefresh'
-          - type: 'null'
-    required: [name, populated, concurrent_refresh_supported, size_bytes, last_refresh]
+    required: [id, payload, last_error, attempts, failed_at]

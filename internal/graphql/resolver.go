@@ -15,7 +15,7 @@ type Reader interface {
 	SupplyHistory(ctx context.Context, sac string, limit int) ([]coverage.Supply, error)
 	LatestReports(ctx context.Context, sac string) (map[uint32]coverage.Report, error)
 	ReportHistory(ctx context.Context, sac string, limit int) ([]coverage.Report, error)
-	Reporters(ctx context.Context) ([]coverage.Reporter, error)
+	Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error)
 }
 
 // Resolver is the dependency injection root for the generated schema.

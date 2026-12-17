@@ -112,7 +112,7 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 				r.Log.Info("replay would upsert",
 					"events", pageSummary.Total(), "assets", pageSummary.Assets,
 					"supply", pageSummary.Supplies, "reports", pageSummary.Reports,
-					"reporters", pageSummary.Reporters, "revoked_reporters", pageSummary.Revoked,
+					"reporters", pageSummary.Reporters, "revoked_reporters", pageSummary.Revoked, "stakes", pageSummary.Stakes,
 					"scanned_to", min(scanned, uint64(to)))
 			} else {
 				applied, err := r.Store.ApplyReplayEvents(ctx, page)
@@ -140,6 +140,6 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 
 	r.Log.Info("replay complete", "from", from, "to", to, "dry_run", dryRun,
 		"events", total.Total(), "assets", total.Assets, "supply", total.Supplies,
-		"reports", total.Reports, "reporters", total.Reporters, "revoked_reporters", total.Revoked)
+		"reports", total.Reports, "reporters", total.Reporters, "revoked_reporters", total.Revoked, "stakes", total.Stakes)
 	return total, nil
 }

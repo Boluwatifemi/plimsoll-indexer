@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -223,6 +222,9 @@ func TestPoolConfigRejectsBadURL(t *testing.T) {
 		t.Fatal("poolConfig on a malformed URL = nil error, want error")
 	} else if !strings.Contains(err.Error(), "parse database url") {
 		t.Errorf("error = %q, want it to name the failure", err)
+	}
+}
+
 func TestListIssuersPageOrdersByAssetCount(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()

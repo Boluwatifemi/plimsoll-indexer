@@ -19,6 +19,7 @@ Examples include:
   no error is recorded.
 - Asset `supply` or `coverage` when no corresponding data exists.
 - Coverage `bps` and `ratio` when coverage cannot be calculated.
+- Supply and report `protocol_version` when the contract event did not carry one.
 - Report `doc_check` before document verification has run.
 - Health `last_event_at` and `last_event_age_seconds` before an event is recorded.
 

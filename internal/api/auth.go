@@ -19,7 +19,6 @@ func APIKeyMiddleware(validator APIKeyValidator, log *slog.Logger, next http.Han
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if validator == nil {
 			writeError(w, http.StatusServiceUnavailable, codeAuthUnavailable, "API key authentication is not configured")
-			writeErrorMessage(w, http.StatusServiceUnavailable, "API key authentication is not configured")
 			return
 		}
 		valid, err := validator.ValidateAPIKey(r.Context(), r.Header.Get("X-Api-Key"))
@@ -30,11 +29,6 @@ func APIKeyMiddleware(validator APIKeyValidator, log *slog.Logger, next http.Han
 		}
 		if !valid {
 			writeError(w, http.StatusUnauthorized, codeUnauthorized, "unauthorized")
-			writeErrorMessage(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-		if !valid {
-			writeErrorMessage(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)

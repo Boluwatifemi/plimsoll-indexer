@@ -41,7 +41,7 @@ func TestApplyEventsPublishesOnlyNewEvents(t *testing.T) {
 		AsOf:   at, Reporter: "GREPORTER", DocHash: "doc", DocURI: "https://example.com",
 	}
 
-	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 101, []any{supply, reserve}); err != nil {
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 101, nil, []any{supply, reserve}); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.batches) != 1 || len(pub.batches[0]) != 2 {
@@ -52,7 +52,7 @@ func TestApplyEventsPublishesOnlyNewEvents(t *testing.T) {
 	next := reserve
 	next.ID = "0000000000000000102-0000000000"
 	next.Ledger = 102
-	if err := s.ApplyEvents(ctx, "plimsoll-events", "c2", 102, []any{supply, reserve, next}); err != nil {
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c2", 102, nil, []any{supply, reserve, next}); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.batches) != 2 || len(pub.batches[1]) != 1 {
@@ -93,7 +93,7 @@ func TestEventsSinceReplaysStoredEventsInOrder(t *testing.T) {
 		Amount: big.NewInt(300),
 		AsOf:   at, Reporter: "GREPORTER", DocHash: "doc", DocURI: "https://example.com",
 	}
-	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 103, []any{asset, supply, report}); err != nil {
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 103, nil, []any{asset, supply, report}); err != nil {
 		t.Fatal(err)
 	}
 	// A figure the reconciler read back from contract state outlives the event

@@ -11,11 +11,9 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
-const testSAC = "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
-
 func applyForTest(t *testing.T, s *Store, events ...any) {
 	t.Helper()
-	if err := s.ApplyEvents(context.Background(), "plimsoll-events", "cursor-test", 1000, events); err != nil {
+	if err := s.ApplyEvents(context.Background(), "plimsoll-events", "cursor-test", 1000, nil, events); err != nil {
 		t.Fatalf("apply events: %v", err)
 	}
 }
@@ -120,10 +118,10 @@ func TestPruneDeletesOldRowsAndKeepsLiveBreakdowns(t *testing.T) {
 		reportAt(t, "report-old", testSAC, coverage.TierTranscribed, 1000, old, 10),
 		reportAt(t, "report-new", testSAC, coverage.TierTranscribed, 2000, recent, 20),
 	)
-	execSQL(t, url, `INSERT INTO breakdowns (hash, sac, body, created_at) VALUES
-		('hash-old', $1, '{"old":true}', $2),
-		('hash-kept', $1, '{"kept":true}', $2),
-		('hash-unreferenced', $1, '{"unused":true}', $2)`, testSAC, old)
+	execSQL(t, url, `INSERT INTO breakdowns (hash, sac, body, created_at, confirmed_at) VALUES
+		('hash-old', $1, '{"old":true}', $2, $2),
+		('hash-kept', $1, '{"kept":true}', $2, $2),
+		('hash-unreferenced', $1, '{"unused":true}', $2, $2)`, testSAC, old)
 
 	result, err := s.Prune(context.Background(), now.AddDate(0, 0, -365))
 	if err != nil {

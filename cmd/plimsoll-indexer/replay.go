@@ -157,7 +157,7 @@ func runRangeReplay(from, to uint64, dryRun bool, databaseURL string, stdout, st
 		return 1
 	}
 	fmt.Fprintf(stdout,
-		"replayed ledgers %d-%d: %d assets, %d supplies, %d reports, %d reporter registrations, %d revocations\n",
-		from, to, summary.Assets, summary.Supplies, summary.Reports, summary.Reporters, summary.Revoked)
+		"replayed ledgers %d-%d: %d assets, %d supplies, %d reports, %d reporter registrations, %d revocations, %d stake changes\n",
+		from, to, summary.Assets, summary.Supplies, summary.Reports, summary.Reporters, summary.Revoked, summary.Stakes)
 	return 0
 }

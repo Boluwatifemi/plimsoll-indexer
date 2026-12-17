@@ -154,6 +154,7 @@ func (p *Poster) warnOnDecimalMismatch(code, issuer, sac string, previous *big.I
 		"previous_ledger", previousLedger,
 		"at_ledger", currentLedger)
 }
+
 // errSupplyLedgerAhead means Horizon served balances at a ledger the RPC has not
 // reached yet. The snapshot cannot be labelled honestly this tick: the contract
 // rejects a ledger from the future, and relabelling the breakdown to the RPC's
@@ -321,6 +322,7 @@ func (p *Poster) postOne(ctx context.Context, sac, code, issuer string) error {
 		if b.Ledger <= last.Ledger {
 			return nil // chain has not advanced past the posted snapshot yet.
 		}
+		p.warnOnDecimalMismatch(code, issuer, sac, last.Amount, last.Ledger, b.TotalInt(), b.Ledger)
 	}
 
 	// The snapshot is about to be signed, so the chain has to have reached the
@@ -373,10 +375,6 @@ func (p *Poster) postOne(ctx context.Context, sac, code, issuer string) error {
 		// The breakdown stays unconfirmed. If the transaction landed after all,
 		// the next tick reads its hash back from the ledger and confirms it;
 		// otherwise pruneBreakdowns deletes it after the grace period.
-		return fmt.Errorf("post_supply: %w", err)
-	}
-	if err := p.Store.ConfirmBreakdown(ctx, hash); err != nil {
-		return fmt.Errorf("posted supply in %s but could not confirm its breakdown: %w", res.TxHash, err)
 		if p.Metrics != nil {
 			p.Metrics.SupplyPostFailed()
 		}
@@ -385,6 +383,9 @@ func (p *Poster) postOne(ctx context.Context, sac, code, issuer string) error {
 	if p.Metrics != nil {
 		p.Metrics.SupplyPostSucceeded()
 		p.Metrics.RecordLastSupplyPost(sac, p.Now())
+	}
+	if err := p.Store.ConfirmBreakdown(ctx, hash); err != nil {
+		return fmt.Errorf("posted supply in %s but could not confirm its breakdown: %w", res.TxHash, err)
 	}
 	p.Log.Info("posted supply", "code", code, "amount", b.Total, "at_ledger", b.Ledger, "tx", res.TxHash)
 	return nil

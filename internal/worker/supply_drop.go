@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"os"
 	"strconv"
+
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
 

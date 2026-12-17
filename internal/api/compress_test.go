@@ -2,7 +2,6 @@ package api
 
 import (
 	"compress/gzip"
-	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,61 +13,26 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
 const compressionSAC = "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
 
+// compressionReader is the API fake with an asset list large enough to cross
+// the compression threshold.
 type compressionReader struct {
-	assets []coverage.Asset
+	*fake
 }
 
-func (r compressionReader) Ping(context.Context) error { return nil }
-func (r compressionReader) ListAssets(context.Context) ([]coverage.Asset, error) {
-	return r.assets, nil
-}
-func (compressionReader) GetAsset(context.Context, string) (coverage.Asset, error) {
-	return coverage.Asset{}, store.ErrNotFound
-}
-func (compressionReader) LatestSupply(context.Context, string) (*coverage.Supply, error) {
-	return nil, nil
-}
-func (compressionReader) LatestSupplies(context.Context, []string) (map[string]*coverage.Supply, error) {
-	return map[string]*coverage.Supply{}, nil
-}
-func (compressionReader) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
-	return nil, nil
-}
-func (compressionReader) LatestReports(context.Context, string) (map[uint32]coverage.Report, error) {
-	return nil, nil
-}
-func (compressionReader) LatestReportsBySAC(context.Context, []string) (map[string]map[uint32]coverage.Report, error) {
-	return map[string]map[uint32]coverage.Report{}, nil
-}
-func (compressionReader) ReportHistory(context.Context, string, int) ([]coverage.Report, error) {
-	return nil, nil
-}
-func (compressionReader) ReportExportPage(context.Context, string, *time.Time, *time.Time, *store.ReportExportCursor, int) ([]store.ReportExportRow, error) {
-	return nil, nil
-}
-func (compressionReader) Reporters(context.Context) ([]coverage.Reporter, error) {
-	return nil, nil
-}
-func (compressionReader) Attestation(context.Context, string) (store.Attestation, error) {
-	return store.Attestation{}, store.ErrNotFound
-}
-func (compressionReader) Breakdown(context.Context, string) ([]byte, error) {
-	return nil, store.ErrNotFound
-}
-func (compressionReader) Progress(context.Context, string) (store.Progress, error) {
-	return store.Progress{}, nil
+func newCompressionReader(assets ...coverage.Asset) compressionReader {
+	return compressionReader{&fake{assets: assets}}
 }
 
 func TestCompressionMiddleware(t *testing.T) {
-	largeStore := compressionReader{assets: []coverage.Asset{{SAC: compressionSAC, Code: strings.Repeat("P", 1200), Issuer: "GISS"}}}
+	largeStore := newCompressionReader(coverage.Asset{SAC: compressionSAC, Code: strings.Repeat("P", 1200), Issuer: "GISS"})
 	s := &Server{
 		Store: largeStore,
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:   func() time.Time { return now },
 	}
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
