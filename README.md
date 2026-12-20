@@ -104,6 +104,25 @@ are, so it is safe on a live database, and on an empty one that holds only
 Run it once after upgrading to a version that reads more events. Disputes, for
 example, were kept only in `raw_events` before the indexer decoded them.
 
+### Indexing only some event types
+
+`INGEST_EVENT_TYPES` limits which events become rows in the typed tables:
+
+```bash
+INGEST_EVENT_TYPES=asset_listed,supply_posted,reserve_posted
+```
+
+Empty, the default, indexes every type. Events left out are still fetched and
+kept in `raw_events`, so after widening the list run `replay` once to fill in
+their history. The filter applies to live ingestion, `replay`, `reindex`,
+`backfill` and reconciliation; `backfill-event-type` names its type itself.
+
+The indexer refuses to start on a list that would leave wrong data behind: an
+unknown name, a type without the ones it depends on (`report_disputed` without
+`dispute_resolved`, say), or no `supply_posted` on an instance that posts
+supply. Upgrade events are always indexed, because the contract version stored
+with every event comes from them. Rows indexed before a type was left out stay.
+
 ### Reporter anchors
 
 Within about a minute of indexing a registration, the indexer checks that the
@@ -158,6 +177,7 @@ progress logs to estimate the full range.
 | Method and path | Returns |
 | --- | --- |
 | `GET /healthz` | `{status, ingested_to_ledger, last_event_ledger, last_event_at, last_event_age_seconds}` |
+| `GET /healthz/db` | Whether Postgres answers, how long it took (`latency_ms`) and the connection `pool`. Independent of ingest progress; `503 db_unavailable` after 2 seconds without an answer |
 | `GET /metrics` | Prometheus gauges: `plimsoll_rpc_last_seen_ledger` per RPC endpoint and `plimsoll_rpc_ledger_drift_ledgers`, the spread between them |
 | `GET /v1/network` | Contract ids, RPC and Horizon URLs |
 | `GET /v1/assets?limit=50&cursor=<opaque>&min_tier=1` | Paginated assets (default limit 50, maximum 200) with latest supply, latest report per tier, coverage and stellar.toml data. Responses include `next_cursor` while another page exists. |
@@ -169,6 +189,7 @@ progress logs to estimate the full range.
 | `GET /v1/assets/{sac}/coverage?from=&to=&interval=1h&min_tier=1` | Coverage time series. Each point uses the latest supply snapshot and the best report posted at or before it, selected and rounded by the same rules as `coverage()` on-chain. `from` and `to` are RFC 3339 timestamps (default: the last 24 hours); `interval` runs from `5m` to `7d`; a request returns at most 1,000 points. |
 | `GET /v1/assets/{sac}/credibility-weights?min_tier=1` | Each registered reporter behind the asset's reserve reports, with the stake the registry tracks for them and their share of the total in basis points. `stake` and `weight_bps` are `null` when the stake is not known, for example on a registry deployed before stakes existed. Informational: `coverage()` is not weighted by stake |
 | `GET /v1/assets/{sac}/tier-breakdown?min_tier=1` | Each reporter's contribution to each tier of the asset's reserve evidence: report count and latest report per tier, whether it is the tier's latest, and which report `coverage()` selects at `min_tier`. All three tiers are listed, strongest first. `diversity` is the asset's concentration metric — distinct reporters and tiers, the Herfindahl–Hirschman index of report counts (`hhi_bps`) and the top reporter's share — recomputed in the same transaction as every new report; `null` without reports |
+| `GET /v1/disputes?status=open&sac=&reporter=&disputer=&limit=100&offset=0` | Disputes across all assets, newest first, each with its `sac`. Filters combine; `next_offset` is present while another page exists |
 | `GET /v1/reporters?tier=auditor_signed&active=true&sort=score&order=desc&limit=100&offset=0` | Every registered reporter, active or revoked unless `active` is given, with the strongest reserve-report tier they have posted, their asset and report counts, and the registry's nullable `reputation_score` and `expires_at`. Sorts by `name`, `address`, `tier`, `score`, `expiry` or `updated_at`; pages with `next_offset`. |
 | `GET /v1/reporters?include_deleted=true` | Registered reporters. De-registered reporters are soft-deleted and left out unless `include_deleted=true`, which also reports their `deleted_at` |
 | `GET /v1/reporters/{address}/stake-lock` | Whether open disputes hold the reporter's stake (`locked`), the first ledger at which none of them does (`unlock_ledger`, `null` when not locked) and the disputes themselves, as indexed up to `as_of_ledger`. `404` for an unknown reporter |

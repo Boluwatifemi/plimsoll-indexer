@@ -104,7 +104,7 @@ func supplyPostedPage(t *testing.T) []protocol.EventInfo {
 }
 
 func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
-	raw, decoded, err := decodePage(supplyPostedPage(t))
+	raw, decoded, err := decodePage(supplyPostedPage(t), soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
 func TestDecodePageKeepsUntrackedEventsRaw(t *testing.T) {
 	page := supplyPostedPage(t)
 	page[0].TopicXDR[0] = b64(t, symVal(t, "admin_transferred"))
-	raw, decoded, err := decodePage(page)
+	raw, decoded, err := decodePage(page, soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,5 +647,20 @@ func TestFailoverGetLatestLedger(t *testing.T) {
 	}
 	if !warnFound {
 		t.Error("expected failover to be logged at WARN level")
+	}
+}
+
+// A filtered event is kept raw, so a wider filter can be applied with replay.
+func TestDecodePageFilterKeepsRawEvents(t *testing.T) {
+	filter, err := soroban.ParseEventFilter("asset_listed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, decoded, err := decodePage(supplyPostedPage(t), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 || len(decoded) != 0 {
+		t.Fatalf("raw = %d, decoded = %d; want 1 and 0", len(raw), len(decoded))
 	}
 }

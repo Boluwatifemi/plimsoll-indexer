@@ -60,6 +60,8 @@ type fake struct {
 	progress      map[string]store.Progress
 	attestation   map[string]store.Attestation
 	disputes      map[string][]coverage.Dispute
+	allDisputes   []coverage.Dispute
+	disputeQuery  store.DisputeFilter
 	vaults        map[string]coverage.Vault
 	tomlSnapshots map[string]coverage.IssuerTomlSnapshot
 	audit         []store.AuditEvent
@@ -268,6 +270,11 @@ func (f *fake) Disputes(_ context.Context, s, status string, _, offset int) ([]c
 		return nil, nil
 	}
 	return filtered[offset:], nil
+}
+
+func (f *fake) ListDisputes(_ context.Context, q store.DisputeFilter, limit, offset int) ([]coverage.Dispute, error) {
+	f.disputeQuery = q
+	return f.allDisputes[min(offset, len(f.allDisputes)):min(offset+limit, len(f.allDisputes))], nil
 }
 
 func TestReporterListFiltersSortsAndPages(t *testing.T) {

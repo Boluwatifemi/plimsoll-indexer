@@ -51,7 +51,7 @@ func main() {
 		case "keygen":
 			os.Exit(runKeygenCommand(args))
 		case "migrate":
-			os.Exit(runMigrateCommand(args))
+			os.Exit(runMigrateCommand(args, os.Stdout, os.Stderr))
 		case "reindex":
 			os.Exit(runReindexCommand(args))
 		case "backfill":
@@ -176,6 +176,9 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Ingest once before the other jobs start, so they see the listed assets.
 	ingestLog := loggers.ingest.With("job", "ingest")
+	if !cfg.EventFilter.All() {
+		ingestLog.Info("event filter enabled", "event_types", cfg.EventFilter.Names())
+	}
 	ingester := &worker.Ingester{
 		RPC:                    rpc,
 		RPCs:                   rpcClients,
@@ -185,6 +188,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
+		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
 	}
 	if observations != nil {
@@ -209,6 +213,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		ContractIDs: []string{cfg.ReporterRegistryID},
 		RegistryID:  cfg.ReporterRegistryID,
 		StartLedger: cfg.StartLedger,
+		Events:      cfg.EventFilter,
 		Log:         reportersLog,
 	}
 	if err := reporterIngester.RunReporters(ctx); err != nil {
@@ -225,6 +230,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		Store:              db,
 		LedgerID:           cfg.CoverageLedgerID,
 		ReporterRegistryID: cfg.ReporterRegistryID,
+		Events:             cfg.EventFilter,
 		Log:                reconcileLog,
 	}
 	if err := reconciler.Run(ctx); err != nil {

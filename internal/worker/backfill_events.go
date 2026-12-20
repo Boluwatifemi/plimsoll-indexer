@@ -6,6 +6,8 @@ import (
 	"log/slog"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 // EventBackfiller retrieves raw contract events across a ledger range and parses
@@ -68,7 +70,7 @@ func (b *EventBackfiller) Run(ctx context.Context) error {
 			filteredEvents = append(filteredEvents, e)
 		}
 
-		raw, decoded, err := decodePage(filteredEvents)
+		raw, decoded, err := decodePage(filteredEvents, soroban.EventFilter{})
 		if err != nil {
 			return err
 		}

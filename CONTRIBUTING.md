@@ -90,6 +90,9 @@ To change the schema:
    `~/.embedded-postgres-go`) and give each test its own database through
    `newDatabase(t)` or `openStore(t)`. `go test -short ./...` skips them.
 
+`plimsoll-indexer migrate -dry-run` prints the migrations a database has not
+applied yet, without applying them.
+
 `0001_initial.sql` is the schema from before migrations. Its statements are
 `IF NOT EXISTS`, so a database created by an older indexer adopts it without
 changes.

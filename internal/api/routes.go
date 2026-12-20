@@ -71,6 +71,50 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/healthz/db",
+			Handle:  (*Server).connectionHealth,
+			Doc: `
+summary: Database connection health
+description: >
+  Runs a query on a pooled Postgres connection and reports how long it took,
+  with the state of the pool. Independent of ingest progress, which /healthz
+  covers. The check gives up after 2 seconds.
+operationId: databaseHealthCheck
+responses:
+  '200':
+    description: Postgres answered
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+            latency_ms:
+              type: number
+              description: Duration of the check, including any wait for a free connection.
+              example: 0.412
+            pool:
+              $ref: '#/components/schemas/ConnectionPool'
+          required: [status, latency_ms, pool]
+  '503':
+    description: >
+      Postgres is unreachable or did not answer in time. details carries the
+      same latency_ms and pool.
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '501':
+    description: The configured store cannot check its connection
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/metrics",
 			Handle:  (*Server).metrics,
 			Doc: `
@@ -736,6 +780,91 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'
   '404':
     description: Asset is not listed, or no live report exists to measure coverage
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/disputes",
+			Handle:  (*Server).disputes,
+			Doc: `
+summary: List disputes across all assets
+description: >
+  Returns disputes opened against any asset's reserve reports, newest first.
+  Filters combine: a dispute is returned when it matches all of them. A filter
+  that matches nothing returns an empty list.
+operationId: listDisputes
+parameters:
+  - name: status
+    in: query
+    required: false
+    description: Restrict to open or resolved disputes; omit for both
+    schema:
+      type: string
+      enum: [open, resolved]
+  - name: sac
+    in: query
+    required: false
+    description: Restrict to one asset, by its Stellar Asset Contract address
+    schema:
+      type: string
+  - name: reporter
+    in: query
+    required: false
+    description: Restrict to disputes of reports signed by this address
+    schema:
+      type: string
+  - name: disputer
+    in: query
+    required: false
+    description: Restrict to disputes opened by this watcher
+    schema:
+      type: string
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of disputes to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of disputes to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Matching disputes
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            disputes:
+              type: array
+              items:
+                allOf:
+                  - type: object
+                    properties:
+                      sac:
+                        type: string
+                        description: Stellar Asset Contract address of the disputed asset.
+                    required: [sac]
+                  - $ref: '#/components/schemas/Dispute'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
+          required:
+            - disputes
+  '400':
+    description: Invalid status, sac, reporter, disputer, limit or offset
     content:
       application/json:
         schema:

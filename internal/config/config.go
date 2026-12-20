@@ -19,6 +19,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 const (
@@ -134,6 +135,10 @@ type Config struct {
 	// registration reaches /v1/reporters within about one ledger (roughly 5s)
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
+
+	// EventFilter selects the event types ingestion indexes. Its zero value is
+	// all of them.
+	EventFilter soroban.EventFilter
 
 	// HTTPKeepAlive is how long an idle connection to Horizon or Soroban RPC
 	// is kept open for reuse. Both are called several times a tick, so
@@ -380,6 +385,15 @@ func Validate() (Config, Report) {
 		rep.fail(i, errors.New("INGEST_WORKERS must be a positive integer"))
 	} else {
 		c.IngestWorkers = workers
+	}
+
+	i = rep.add("INGEST_EVENT_TYPES", "comma-separated event types; empty for all", os.Getenv("INGEST_EVENT_TYPES"), false, false)
+	if c.EventFilter, err = LoadEventFilter(); err != nil {
+		rep.fail(i, err)
+	} else if (c.PosterSecret != "" || c.PosterSecretName != "") && !c.EventFilter.Allows(soroban.EventSupplyPosted) {
+		// The poster skips a supply it can see was posted; blind to its own
+		// posts it would submit a transaction on every tick.
+		rep.fail(i, errors.New("INGEST_EVENT_TYPES must include supply_posted on an instance that posts supply"))
 	}
 
 	i = rep.add("SECRETS_PROVIDER", "enum: env | ssm | gcp", c.SecretsProvider, false, false)
@@ -659,6 +673,16 @@ func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {
 		keys = append(keys, key)
 	}
 	return keys, nil
+}
+
+// LoadEventFilter reads INGEST_EVENT_TYPES alone, for commands that need no
+// other configuration.
+func LoadEventFilter() (soroban.EventFilter, error) {
+	f, err := soroban.ParseEventFilter(os.Getenv("INGEST_EVENT_TYPES"))
+	if err != nil {
+		return f, fmt.Errorf("INGEST_EVENT_TYPES: %w", err)
+	}
+	return f, nil
 }
 
 // loadPosterSecret returns the poster secret from SUPPLY_POSTER_SECRET or,

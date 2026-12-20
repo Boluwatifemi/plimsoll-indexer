@@ -70,6 +70,8 @@ type Reader interface {
 	// ContractCodeEpochs backs /v1/contracts/{contract}/versions (#283).
 	ContractCodeEpochs(ctx context.Context, contract string) ([]store.CodeEpoch, error)
 	Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error)
+	// ListDisputes backs /v1/disputes, across every asset (#361).
+	ListDisputes(ctx context.Context, f store.DisputeFilter, limit, offset int) ([]coverage.Dispute, error)
 	Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error)
 	Breakdown(ctx context.Context, hash string) ([]byte, error)
 	Attestation(ctx context.Context, sac string) (store.Attestation, error)

@@ -68,6 +68,10 @@ type Ingester struct {
 	// ledgers; normal ingestion leaves it nil.
 	OnProgress func(scannedLedger uint32)
 	Metrics    ingestMetrics
+	// Events selects the event types decoded into typed rows. Every event is
+	// still kept in raw_events, so a wider filter can be applied later with
+	// replay.
+	Events soroban.EventFilter
 
 	// mu guards the fields below: contract streams are ingested concurrently.
 	mu sync.Mutex
@@ -225,7 +229,7 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			}
 			return fmt.Errorf("getEvents: %w", err)
 		}
-		raw, decoded, err := decodePage(resp.Events)
+		raw, decoded, err := decodePage(resp.Events, in.Events)
 		if err != nil {
 			return err
 		}
@@ -336,7 +340,7 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 			}
 			return fmt.Errorf("getEvents for reporters: %w", err)
 		}
-		raw, decoded, err := decodePage(resp.Events)
+		raw, decoded, err := decodePage(resp.Events, in.Events)
 		if err != nil {
 			return err
 		}
@@ -414,19 +418,19 @@ func outsideRetention(err error) bool {
 }
 
 // decodePage turns one page of RPC events into the typed events this indexer
-// stores. raw keeps every event in the page, including the ones the decoder
-// does not track, so they can be decoded later (see store.ReplayRawEvents).
+// stores. raw keeps every event in the page, including the ones filter leaves
+// out or the decoder does not track, so they can be decoded later (see store.ReplayRawEvents).
 //
 // Every event a page carries is kept. RPC used to mark events raised by calls
 // that later failed with inSuccessfulContractCall=false, and stopped sending
 // the field once it only ever returned events from successful calls. Filtering
 // on it silently dropped every event once the field went missing, which wedged
 // ingestion, so the filter is gone rather than defaulted either way.
-func decodePage(events []protocol.EventInfo) ([]soroban.RawEvent, []any, error) {
+func decodePage(events []protocol.EventInfo, filter soroban.EventFilter) ([]soroban.RawEvent, []any, error) {
 	raw := make([]soroban.RawEvent, 0, len(events))
 	decoded := make([]any, 0, len(events))
 	for _, e := range events {
-		ev, err := soroban.Decode(e)
+		ev, err := filter.Decode(e)
 		if err != nil {
 			return nil, nil, err
 		}

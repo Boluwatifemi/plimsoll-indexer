@@ -461,3 +461,26 @@ func TestReconcileToleratesARegistryWithoutStakes(t *testing.T) {
 		t.Error("a failed stake read was swallowed")
 	}
 }
+
+// Reading contract state back must not restore what the filter leaves out.
+func TestReconcileFollowsTheEventFilter(t *testing.T) {
+	for list, want := range map[string][]string{
+		"asset_listed":                nil,
+		"asset_listed,supply_posted":  {"get_supply"},
+		"asset_listed,reserve_posted": {"get_report", "get_report", "get_report"},
+	} {
+		filter, err := soroban.ParseEventFilter(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &readFake{supply: xdr.ScVal{Type: xdr.ScValTypeScvVoid}}
+		rc := newReconciler(c, &recStore{})
+		rc.Events = filter
+		if err := rc.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(c.reads, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: read %v, want %v", list, c.reads, want)
+		}
+	}
+}

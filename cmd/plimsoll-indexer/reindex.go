@@ -98,6 +98,7 @@ func runReindexCommand(args []string) int {
 		Store:       db,
 		ContractIDs: []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		StartLedger: from,
+		Events:      cfg.EventFilter,
 		Log:         log.With("job", "reindex"),
 	}
 	// Report every 1 000 ledgers the scan crosses, starting at the first
