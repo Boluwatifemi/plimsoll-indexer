@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -146,5 +147,58 @@ func TestWebhookDeliveryLifecycle(t *testing.T) {
 	}
 	if attempts != 3 || status != 200 || deliveredAt == nil {
 		t.Fatalf("delivery log: attempts=%d status=%d delivered_at=%v", attempts, status, deliveredAt)
+	}
+}
+
+// Due deliveries come back in queue order, and none overtakes an earlier one
+// to the same webhook that is waiting for its retry (#367).
+func TestDueDeliveriesKeepQueueOrder(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	hook := func() int64 {
+		t.Helper()
+		w, err := s.CreateCoverageWebhook(ctx, coverage.Webhook{URL: "https://integrator.example/hook", SAC: "CSAC", MinBps: 9_500, MinTier: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.ID
+	}
+	a, b := hook(), hook()
+	for _, id := range []int64{a, a, b, a} {
+		if err := s.EnqueueCoverageWebhookDelivery(ctx, id, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due := func() []int64 {
+		t.Helper()
+		list, err := s.DueCoverageWebhookDeliveries(ctx, 10, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := []int64{}
+		for _, d := range list {
+			ids = append(ids, d.ID)
+		}
+		return ids
+	}
+	all := due()
+	if len(all) != 4 || !slices.IsSorted(all) {
+		t.Fatalf("due = %v, want all four in queue order", all)
+	}
+	fail := func(id int64, next time.Duration) {
+		t.Helper()
+		if err := s.RecordCoverageWebhookAttempt(ctx, id, 500, "status 500", false, time.Now().Add(next)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fail(all[0], time.Hour)
+	if got := due(); !slices.Equal(got, []int64{all[2]}) {
+		t.Fatalf("while a's first delivery backs off, due = %v, want only b's %d", got, all[2])
+	}
+	// The second attempt is the last one allowed, so the queue moves on.
+	fail(all[0], time.Hour)
+	if got := due(); !slices.Equal(got, all[1:]) {
+		t.Fatalf("after a's first delivery is given up, due = %v, want %v", got, all[1:])
 	}
 }

@@ -49,6 +49,23 @@ jobs:
       - name: staticcheck
         run: staticcheck ./...
 
+  # Production runs the schema of the branch a pull request merges into. Build
+  # that schema, fill every table, and apply the pull request's migrations.
+  migrations:
+    name: migrations
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      # The checkout is the merge commit; its first parent is the base branch.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: New migrations upgrade the production schema
+        run: scripts/ci-migration-compat.sh HEAD^1
+
   # Runs the built binary against a real Stellar node: a fresh Postgres, a
   # signed transaction, its event ingested and stored, and a clean shutdown.
   # Everything else in CI uses fakes for the network.

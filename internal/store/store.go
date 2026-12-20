@@ -844,6 +844,28 @@ func (s *Store) GetAsset(ctx context.Context, sac string) (coverage.Asset, error
 	return a, err
 }
 
+// GetAssets returns the listed assets among sacs, in no particular order.
+func (s *Store) GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset, error) {
+	defer measureQuery("get_assets")()
+	rows, err := s.pool.Query(ctx, `SELECT `+assetCols+` FROM assets WHERE sac = ANY($1)`, sacs)
+	if err != nil {
+		return nil, fmt.Errorf("query assets: %w", err)
+	}
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan asset: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read assets: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) SupplyHistory(ctx context.Context, sac string, limit int) ([]coverage.Supply, error) {
 	return s.querySupplies(ctx, `
 		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version

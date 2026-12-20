@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -154,6 +155,16 @@ func (f *fake) GetAsset(_ context.Context, s string) (coverage.Asset, error) {
 		}
 	}
 	return coverage.Asset{}, store.ErrNotFound
+}
+
+func (f *fake) GetAssets(_ context.Context, sacs []string) ([]coverage.Asset, error) {
+	var out []coverage.Asset
+	for _, a := range f.assets {
+		if slices.Contains(sacs, a.SAC) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 func (f *fake) LatestSupplies(_ context.Context, sacs []string) (map[string]*coverage.Supply, error) {

@@ -89,6 +89,19 @@ To change the schema:
    server for the package (the binaries download once, to
    `~/.embedded-postgres-go`) and give each test its own database through
    `newDatabase(t)` or `openStore(t)`. `go test -short ./...` skips them.
+5. Keep it compatible with the release that is running. CI's `migrations` job
+   builds the schema of the base branch, fills every table from
+   `internal/store/testdata/production_seed.sql`, applies your migration and
+   fails if a merged migration changed, the upgrade fails on existing rows, rows
+   disappear, or the running release would break: a column it uses is removed,
+   retyped or newly required. Run it with `scripts/ci-migration-compat.sh`
+   (after `git fetch origin main`; pass another ref to upgrade from that). Add a
+   row to the seed for every new table.
+
+   To remove a column, stop using it in one release and drop it in a later one.
+   The migration that drops it says why on a line of its own, which turns off
+   the checks on columns and row counts:
+   `-- compat: breaking <reason>`.
 
 `plimsoll-indexer migrate -dry-run` prints the migrations a database has not
 applied yet, without applying them.

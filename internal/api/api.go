@@ -47,6 +47,8 @@ type Reader interface {
 	ListAssets(ctx context.Context) ([]coverage.Asset, error)
 	SearchAssets(ctx context.Context, q string) ([]coverage.Asset, error)
 	GetAsset(ctx context.Context, sac string) (coverage.Asset, error)
+	// GetAssets returns the listed assets among sacs, in no particular order.
+	GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset, error)
 	BatchCoverage(ctx context.Context, sacs []string) (map[string]store.CoverageData, error)
 	LatestSupply(ctx context.Context, sac string) (*coverage.Supply, error)
 	LatestSupplies(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error)
@@ -1009,24 +1011,9 @@ func (s *Server) headAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) batchCoverage(w http.ResponseWriter, r *http.Request) {
-	const maxAssets = 50
-	const maxBodyBytes = 4096
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(body) > maxBodyBytes {
-		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be a JSON array of 1 to 50 SAC addresses")
+	sacs, ok := parseSACBatch(w, r)
+	if !ok {
 		return
-	}
-	var sacs []string
-	if err := json.Unmarshal(body, &sacs); err != nil || len(sacs) == 0 || len(sacs) > maxAssets {
-		writeError(w, http.StatusBadRequest, codeInvalidBody, "request body must be a JSON array of 1 to 50 SAC addresses")
-		return
-	}
-	for _, sac := range sacs {
-		if !strkey.IsValidContractAddress(sac) {
-			writeError(w, http.StatusBadRequest, codeInvalidSAC, "each asset must be a contract strkey")
-			return
-		}
 	}
 
 	data, err := s.Store.BatchCoverage(r.Context(), sacs)

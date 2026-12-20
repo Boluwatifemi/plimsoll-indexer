@@ -27,6 +27,9 @@ tick; it does not stop the process. The process exits non-zero if the
 environment fails validation, the database cannot be opened, or the HTTP server
 fails.
 
+For deployments with many assets or heavy traffic, see the
+[performance tuning guide](performance.md).
+
 ## Configuration
 
 Required: `DATABASE_URL`, `COVERAGE_LEDGER_ID`, `REPORTER_REGISTRY_ID`. Before

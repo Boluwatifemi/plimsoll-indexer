@@ -185,6 +185,8 @@ progress logs to estimate the full range.
 | `HEAD /v1/assets/{sac}` | Status only, no response body: `200` if the asset is listed, `404` if not |
 | `GET /v1/assets/{sac}/supply?limit=100` | Supply snapshot history. Each row carries `source`: `event` for a figure decoded from a contract event, with the `tx_hash` that produced it, or `chain` for one recovered from contract state after an ingestion gap, where `tx_hash` is empty. `protocol_version` is the semver the event was written under, `null` until the deployed contracts send one. |
 | `GET /v1/assets/{sac}/reports?limit=100` | Reserve report history, with the same `source` and `protocol_version` |
+| `POST /v1/assets/batch?min_tier=1` | The `GET /v1/assets/{sac}` document for each asset in a JSON array of 1 to 50 SAC addresses, in request order. Addresses that are not listed come back in `not_listed`; repeated ones are answered once |
+| `POST /v1/assets/batch-covered` | Only the coverage of each asset in a JSON array of 1 to 50 SAC addresses, in request order |
 | `GET /v1/assets/{sac}/coverage/now` | The `bps`, `tier`, `as_of` and `reporter` of the live report `coverage()` selects, without the asset document. `404` when no live report exists |
 | `GET /v1/assets/{sac}/coverage?from=&to=&interval=1h&min_tier=1` | Coverage time series. Each point uses the latest supply snapshot and the best report posted at or before it, selected and rounded by the same rules as `coverage()` on-chain. `from` and `to` are RFC 3339 timestamps (default: the last 24 hours); `interval` runs from `5m` to `7d`; a request returns at most 1,000 points. |
 | `GET /v1/assets/{sac}/credibility-weights?min_tier=1` | Each registered reporter behind the asset's reserve reports, with the stake the registry tracks for them and their share of the total in basis points. `stake` and `weight_bps` are `null` when the stake is not known, for example on a registry deployed before stakes existed. Informational: `coverage()` is not weighted by stake |
@@ -289,7 +291,8 @@ The payload carries `event` (`coverage_dropped`), `webhook_id`, `sac`,
 `supply_posted_at`, `report_as_of` and `sent_at`; amounts are decimal strings
 and timestamps are UTC. Deliveries are logged in `coverage_webhook_deliveries` and
 retried with exponential backoff (30s, 1m, 2m, 4m) until they succeed or five
-attempts have been made.
+attempts have been made. Each webhook receives its alerts in the order they were
+raised: later ones wait while an earlier one is being retried.
 ### Live events
 
 `GET /v1/events` streams ingested events as server-sent events, so a dashboard
@@ -437,7 +440,8 @@ still posted; set it to `false` to silence the warning.
 `STELLAR_RPC_URL` is required there. `standalone` points at a local
 [stellar/quickstart](https://github.com/stellar/quickstart) on `localhost:8000`.
 
-Running it in production? See the [operations runbook](docs/runbook.md).
+Running it in production? See the [operations runbook](docs/runbook.md), and the
+[performance tuning guide](docs/performance.md) for high-throughput deployments.
 
 ## Docker
 

@@ -319,6 +319,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/batch:
+    post:
+      summary: Get several assets in one request
+      description: >
+        Returns the same document as GET /v1/assets/{sac} for each listed address, in
+        request order. Addresses that are not listed are returned in not_listed
+        instead of failing the request, and repeated addresses are answered once.
+      operationId: batchGetAssets
+      parameters:
+        - name: min_tier
+          in: query
+          required: false
+          description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+          schema:
+            type: integer
+            enum: [1, 2, 3]
+            default: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              maxItems: 50
+              items:
+                type: string
+                pattern: '^C[A-Z2-7]{55}$'
+      responses:
+        '200':
+          description: The listed assets, and the addresses that are not listed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  assets:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Asset'
+                  not_listed:
+                    type: array
+                    items:
+                      type: string
+                required: [assets, not_listed]
+        '400':
+          description: Invalid min_tier, or an empty, oversized or invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/assets/batch-covered:
     post:
       summary: Get coverage status for multiple assets
