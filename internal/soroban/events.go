@@ -17,6 +17,7 @@ const (
 	EventReporterSet             = "reporter_set"
 	EventReporterMetadataUpdated = "reporter_metadata_updated"
 	EventReporterRevoked         = "reporter_revoked"
+	EventReporterSuspended       = "reporter_suspended"
 	EventThresholdsUpdated       = "thresholds_updated"
 	EventStakeChanged            = "stake_changed"
 )
@@ -84,6 +85,11 @@ type ReporterMetadataUpdated struct {
 }
 
 type ReporterRevoked struct {
+	Meta
+	Reporter string
+}
+
+type ReporterSuspended struct {
 	Meta
 	Reporter string
 }
@@ -181,6 +187,9 @@ func Decode(e protocol.EventInfo) (any, error) {
 		return out, d.wrap(e.ID, name)
 	case EventReporterRevoked:
 		out := ReporterRevoked{Meta: meta, Reporter: d.topicAddr(1)}
+		return out, d.wrap(e.ID, name)
+	case EventReporterSuspended:
+		out := ReporterSuspended{Meta: meta, Reporter: d.topicAddr(1)}
 		return out, d.wrap(e.ID, name)
 	case EventStakeChanged:
 		f := d.fields(value)

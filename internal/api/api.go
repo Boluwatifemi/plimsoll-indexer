@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
@@ -80,6 +81,7 @@ type Reader interface {
 	Stats(ctx context.Context, dayStart time.Time) (store.Stats, error)
 	GetVault(ctx context.Context, sac string) (coverage.Vault, error)
 	LatestIssuerToml(ctx context.Context, issuer string) (coverage.IssuerTomlSnapshot, error)
+	ReporterReports(ctx context.Context, address string) (pgx.Rows, error)
 }
 
 // CoverageWebhookStore is what the API needs to manage coverage threshold
@@ -1536,6 +1538,150 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := map[string]any{"reporters": out}
+	if next != nil {
+		body["next_offset"] = *next
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// reporterContributions lists every asset where this reporter has posted a
+// reserve report, along with their per-asset coverage share (bps) and tier.
+// This is useful for credentialing/whitelisting a reporter's coverage across
+// the protocol.
+func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
+	address := r.PathValue("address")
+	if address == "" {
+		writeErrorMessage(w, http.StatusBadRequest, "address parameter is required")
+		return
+	}
+	minTier, ok := parseTier(w, r)
+	if !ok {
+		return
+	}
+	minBps, ok := parseMinBps(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	offset, ok := parseOffset(w, r)
+	if !ok {
+		return
+	}
+
+	// Get all reserve reports for this reporter using the store
+	rows, err := s.Store.ReporterReports(r.Context(), address)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	defer rows.Close()
+
+	type contribution struct {
+		SAC      string
+		Tier     uint32
+		Amount   string
+		AsOf     time.Time
+		Reporter string
+		DocURI   string
+	}
+
+	// Collect unique SACs
+	sacSet := make(map[string]bool)
+	var contributions []contribution
+	for rows.Next() {
+		var c contribution
+		if err := rows.Scan(&c.SAC, &c.Tier, &c.Amount, &c.AsOf,
+			&c.Reporter, &c.DocURI); err != nil {
+			s.fail(w, err)
+			return
+		}
+		if !sacSet[c.SAC] {
+			sacSet[c.SAC] = true
+			contributions = append(contributions, c)
+		}
+	}
+	rows.Close()
+
+	if len(contributions) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"contributions": []any{},
+			"total_assets":  0,
+		})
+		return
+	}
+
+	// Get supplies for all SACs
+	supplies, err := s.Store.LatestSupplies(r.Context(), func() []string {
+		sacs := make([]string, 0, len(contributions))
+		for _, c := range contributions {
+			sacs = append(sacs, c.SAC)
+		}
+		return sacs
+	}())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+
+	// Filter by min_bps and min_tier
+	var filtered []contribution
+	for _, c := range contributions {
+		// Check tier filter
+		if uint32(minTier) > 0 && c.Tier < uint32(minTier) {
+			continue
+		}
+		// Get supply for this SAC
+		sp, ok := supplies[c.SAC]
+		if !ok || sp == nil || sp.Amount.Sign() <= 0 {
+			if minBps > 0 {
+				continue
+			}
+		}
+		if sp != nil && sp.Amount.Sign() > 0 {
+			amount, err := store.ParseAmount(c.Amount)
+			if err != nil {
+				continue
+			}
+			bps := coverage.BPS(amount, sp.Amount)
+			if uint32(minBps) > 0 && bps < uint32(minBps) {
+				continue
+			}
+		}
+		filtered = append(filtered, c)
+	}
+
+	// Paginate
+	page, next := pageOf(filtered, limit, offset)
+	outContribs := make([]map[string]any, 0, len(page))
+	for _, c := range page {
+		sp, ok := supplies[c.SAC]
+		var bps *uint32
+		if ok && sp != nil && sp.Amount.Sign() > 0 {
+			amount, err := store.ParseAmount(c.Amount)
+			if err == nil {
+				b := coverage.BPS(amount, sp.Amount)
+				bpsPtr := b
+				bps = &bpsPtr
+			}
+		}
+		point := map[string]any{
+			"sac":      c.SAC,
+			"code":     "",
+			"issuer":   "",
+			"tier":     c.Tier,
+			"bps":      bps,
+			"as_of":    c.AsOf.UTC().Format(time.RFC3339),
+			"reporter": c.Reporter,
+			"doc_uri":  c.DocURI,
+		}
+		outContribs = append(outContribs, point)
+	}
+
+	totalAssets := len(contributions)
+	body := map[string]any{"contributions": outContribs, "total_assets": totalAssets}
 	if next != nil {
 		body["next_offset"] = *next
 	}

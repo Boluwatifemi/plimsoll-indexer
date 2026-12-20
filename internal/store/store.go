@@ -1220,8 +1220,71 @@ func (s *Store) LatestReports(ctx context.Context, sac string) (map[uint32]cover
 	return out, nil
 }
 
-// LatestReporterReports returns the newest report by as_of date for each
+// AtRiskAssets returns assets whose coverage would be below minBps.
+// It uses a SQL-level bps comparison: reserves * 10000 / supply < minBps.
+// This is more efficient than fetching all assets and computing in Go.
+// The comparison: (reserves * 10000 / NULLIF(supply, 0)) < minBps
+func (s *Store) AtRiskAssets(ctx context.Context, minBps uint32) ([]coverage.Asset, error) {
+	const atRiskAssetsSQL = `SELECT a.sac, a.code, a.issuer, a.listed_ledger, a.listed_at FROM assets a WHERE EXISTS (SELECT 1 FROM supply_snapshots s WHERE s.sac = a.sac ORDER BY s.at_ledger DESC LIMIT 1) AND EXISTS (SELECT 1 FROM reserve_reports r WHERE r.sac = a.sac ORDER BY r.tier, r.as_of DESC LIMIT 1) AND CAST((SELECT r2.amount FROM reserve_reports r2 WHERE r2.sac = a.sac ORDER BY r2.tier, r2.as_of DESC LIMIT 1) AS numeric) * 10000 / NULLIF((SELECT s2.amount FROM supply_snapshots s2 WHERE s2.sac = a.sac ORDER BY s2.at_ledger DESC LIMIT 1), 0) < $1 ORDER BY a.code, a.issuer`
+	rows, err := s.pool.Query(ctx, atRiskAssetsSQL, minBps)
+	if err != nil {
+		return nil, fmt.Errorf("query at-risk assets: %w", err)
+	}
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		var sac, code, issuer string
+		var listedLedger int64
+		if err := rows.Scan(&sac, &code, &issuer, &listedLedger); err != nil {
+			return nil, fmt.Errorf("scan at-risk asset: %w", err)
+		}
+		a := coverage.Asset{
+			SAC:           sac,
+			Code:          code,
+			Issuer:        issuer,
+			ListedLedger:  uint32(listedLedger),
+			ListedAt:      time.Time{},
+			Toml:          nil,
+			TomlCheckedAt: nil,
+			TomlError:     "",
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate at-risk assets: %w", err)
+	}
+	return out, nil
+} // LatestReporterReports returns the newest report by as_of date for each
 // active reporter that has submitted at least one report.
+// IsReporterSuspended reports whether a reporter is currently suspended.
+// A suspended reporter has their row still in the registry (so reports they
+// posted still resolve to an address) but they cannot post new reports until
+// they re-register.
+func (s *Store) IsReporterSuspended(ctx context.Context, address string) (bool, error) {
+	defer measureQuery("is_reporter_suspended")()
+	var suspendedAt *time.Time
+	err := s.pool.QueryRow(ctx,
+		`SELECT suspended_at FROM reporters WHERE address = $1`, address,
+	).Scan(&suspendedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("query reporter suspension: %w", err)
+	}
+	return suspendedAt != nil, nil
+}
+
+// ReporterReports returns the reserve reports for a given reporter, ordered by
+// as_of date descending. This is used by the /v1/reporters/{address}/contributions
+// endpoint to list per-asset coverage shares.
+func (s *Store) ReporterReports(ctx context.Context, address string) (pgx.Rows, error) {
+	return s.pool.Query(ctx, `
+		SELECT sac, tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri
+		FROM reserve_reports WHERE reporter = $1
+		ORDER BY as_of DESC`, address)
+}
+
 func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestReport, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (rr.reporter) rr.reporter, rr.as_of
@@ -1943,6 +2006,15 @@ func (s *Store) ValidateAPIKey(ctx context.Context, key string) (bool, error) {
 // 'Infinity') is an error, never zero: a zero would be served as zero supply
 // or zero reserves, which the API reports as a real reading.
 func parseAmount(s string) (*big.Int, error) {
+	n, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return nil, fmt.Errorf("amount %q is not an integer", s)
+	}
+	return n, nil
+}
+
+// ParseAmount is the exported version of parseAmount, usable from the API package.
+func ParseAmount(s string) (*big.Int, error) {
 	n, ok := new(big.Int).SetString(s, 10)
 	if !ok {
 		return nil, fmt.Errorf("amount %q is not an integer", s)
