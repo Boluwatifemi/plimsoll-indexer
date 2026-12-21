@@ -463,6 +463,9 @@ func (in *Ingester) startLedger(ctx context.Context, contractIDs []string) (uint
 			"start_ledger", start, "oldest_ledger", probe.OldestLedger)
 		start = probe.OldestLedger
 	}
+	if in.StartLedger > 0 && in.StartLedger < probe.OldestLedger {
+		return 0, fmt.Errorf("start ledger %d is older than RPC retention (oldest: %d)", in.StartLedger, probe.OldestLedger)
+	}
 	return start, nil
 }
 

@@ -1,4 +1,3 @@
-// Package store persists indexed Plimsoll state in Postgres.
 package store
 
 import (
@@ -10,17 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
-
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
+
 
 var ErrNotFound = errors.New("not found")
 
@@ -2486,4 +2484,20 @@ func (s *Store) ListFailedWebhookAttempts(ctx context.Context, webhookID int64, 
 		return nil, fmt.Errorf("list failed webhook attempts rows: %w", err)
 	}
 	return out, nil
+}
+type ProtocolStats struct {
+	TotalAssets    int64 `json:"total_assets"`
+	TotalReporters int64 `json:"total_reporters"`
+	TotalReports   int64 `json:"total_reports"`
+}
+
+func (s *Store) GetStats(ctx context.Context) (ProtocolStats, error) {
+	var stats ProtocolStats
+	err := s.db.QueryRow(ctx, `
+		SELECT 
+		  (SELECT COUNT(*) FROM assets),
+		  (SELECT COUNT(*) FROM reporters WHERE revoked_at_ledger IS NULL),
+		  (SELECT COUNT(*) FROM reserve_reports)
+	`).Scan(&stats.TotalAssets, &stats.TotalReporters, &stats.TotalReports)
+	return stats, err
 }
