@@ -142,6 +142,24 @@ func OpenWithPassword(ctx context.Context, url, password string) (*Store, error)
 	return &Store{pool: pool}, nil
 }
 
+// OpenReadReplica connects to a replica without running migrations. The caller
+// is responsible for using this store only for reads.
+func OpenReadReplica(ctx context.Context, url, password string) (*Store, error) {
+	cfg, err := poolConfig(url, password)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+	return &Store{pool: pool}, nil
+}
+
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
 // any, before the pool connects.
 func poolConfig(url, password string) (*pgxpool.Config, error) {

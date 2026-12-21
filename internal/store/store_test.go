@@ -225,6 +225,28 @@ func TestPoolConfigRejectsBadURL(t *testing.T) {
 	}
 }
 
+func TestOpenReadReplicaDoesNotRunMigrations(t *testing.T) {
+	url := newDatabase(t)
+	replica, err := OpenReadReplica(context.Background(), url, "")
+	if err != nil {
+		t.Fatalf("OpenReadReplica: %v", err)
+	}
+	defer replica.Close()
+
+	var one int
+	if err := replica.pool.QueryRow(context.Background(), `SELECT 1`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("replica query = %d, %v; want 1, nil", one, err)
+	}
+	var migrated bool
+	if err := replica.pool.QueryRow(context.Background(),
+		`SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&migrated); err != nil {
+		t.Fatalf("check replica schema: %v", err)
+	}
+	if migrated {
+		t.Fatal("OpenReadReplica must not run schema migrations")
+	}
+}
+
 func TestListIssuersPageOrdersByAssetCount(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()

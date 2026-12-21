@@ -108,6 +108,20 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		return err
 	}
 	defer db.Close()
+	var apiReader api.Reader = db
+	if cfg.DatabaseReadReplicaURL != "" {
+		replicaPassword := cfg.DatabaseReadReplicaPassword
+		if replicaPassword == "" {
+			replicaPassword = cfg.DatabasePassword
+		}
+		replica, err := store.OpenReadReplica(ctx, cfg.DatabaseReadReplicaURL, replicaPassword)
+		if err != nil {
+			return fmt.Errorf("open database read replica: %w", err)
+		}
+		defer replica.Close()
+		apiReader = replica
+		log.Info("API reads routed to database read replica")
+	}
 
 	// Ingestion publishes into this hub, and /v1/events streams from it. It is
 	// in-process: one instance fans out to its own clients, and a reconnecting
@@ -365,7 +379,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
+		graphqlHandler = graphql.NewHandler(apiReader, cfg.IsProduction())
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
@@ -379,7 +393,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	}
 
 	apiServer := &api.Server{
-		Store: db,
+		Store: apiReader,
 		Network: api.NetworkInfo{
 			NetworkPassphrase:  cfg.NetworkPassphrase,
 			RPCURL:             cfg.RPCURL,

@@ -83,6 +83,7 @@ func setBase(t *testing.T) {
 		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET",
 		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
+		"DATABASE_READ_REPLICA_URL", "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
 	} {
 		t.Setenv(k, "")
@@ -345,6 +346,32 @@ func TestLoadIngestWorkers(t *testing.T) {
 	}
 	if got.IngestWorkers != 1 {
 		t.Errorf("IngestWorkers = %d, want 1", got.IngestWorkers)
+	}
+}
+
+func TestLoadDatabaseReadReplica(t *testing.T) {
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_URL", "postgresql://replica@db:5432/plimsoll")
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseReadReplicaURL != "postgresql://replica@db:5432/plimsoll" ||
+		got.DatabaseReadReplicaPasswordName != "/plimsoll/replica-db" {
+		t.Fatalf("read replica config = %+v", got)
+	}
+
+	t.Setenv("DATABASE_READ_REPLICA_URL", "https://not-postgres.example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want invalid replica URL error, got %v", err)
+	}
+
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "requires DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want replica password without URL error, got %v", err)
 	}
 }
 
@@ -908,14 +935,17 @@ func (s *stubProvider) Close() error { return nil }
 // values and that an unnamed one keeps its environment fallback.
 func TestResolveSecrets(t *testing.T) {
 	p := &stubProvider{values: map[string]string{
-		"/plimsoll/poster": "poster-from-backend",
-		"/plimsoll/db":     "db-from-backend",
+		"/plimsoll/poster":     "poster-from-backend",
+		"/plimsoll/db":         "db-from-backend",
+		"/plimsoll/replica-db": "replica-db-from-backend",
 	}}
 	cfg := Config{
-		SecretsProvider:      secrets.SSM,
-		PosterSecret:         "poster-from-env",
-		PosterSecretName:     "/plimsoll/poster",
-		DatabasePasswordName: "/plimsoll/db",
+		SecretsProvider:                 secrets.SSM,
+		PosterSecret:                    "poster-from-env",
+		PosterSecretName:                "/plimsoll/poster",
+		DatabasePasswordName:            "/plimsoll/db",
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
 	}
 	if err := cfg.ResolveSecrets(context.Background(), p); err != nil {
 		t.Fatalf("ResolveSecrets: %v", err)
@@ -925,6 +955,24 @@ func TestResolveSecrets(t *testing.T) {
 	}
 	if cfg.DatabasePassword != "db-from-backend" {
 		t.Errorf("DatabasePassword = %q, want the backend value", cfg.DatabasePassword)
+	}
+	if cfg.DatabaseReadReplicaPassword != "replica-db-from-backend" {
+		t.Errorf("DatabaseReadReplicaPassword = %q, want the backend value", cfg.DatabaseReadReplicaPassword)
+	}
+}
+
+func TestResolveSecretsReportsReplicaSecretFailure(t *testing.T) {
+	p := &stubProvider{err: errors.New("access denied")}
+	cfg := Config{
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
+	}
+	err := cfg.ResolveSecrets(context.Background(), p)
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME") {
+		t.Fatalf("want replica password lookup error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "/plimsoll/replica-db") {
+		t.Fatalf("replica secret error should name its key: %v", err)
 	}
 }
 
@@ -979,25 +1027,33 @@ func TestResolveSecretsRejectsNilProvider(t *testing.T) {
 // whether credentials are set but never their values.
 func TestConfigLogValueRedactsCredentials(t *testing.T) {
 	cfg := Config{
-		Network:              "testnet",
-		SecretsProvider:      secrets.SSM,
-		DatabaseURL:          "postgres://plimsoll:db-password-value@db:5432/plimsoll",
-		PosterSecret:         "poster-secret-value",
-		DatabasePassword:     "db-password-value",
-		WebhookAdminToken:    "admin-token-value",
-		WebhookEncryptionKey: "encryption-key-value",
+		Network:                     "testnet",
+		SecretsProvider:             secrets.SSM,
+		DatabaseURL:                 "postgres://plimsoll:db-password-value@db:5432/plimsoll",
+		DatabaseReadReplicaURL:      "postgres://plimsoll:replica-db-password-value@replica:5432/plimsoll",
+		PosterSecret:                "poster-secret-value",
+		DatabasePassword:            "db-password-value",
+		DatabaseReadReplicaPassword: "replica-db-password-value",
+		WebhookAdminToken:           "admin-token-value",
+		WebhookEncryptionKey:        "encryption-key-value",
 	}
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg)
 	out := buf.String()
-	for _, leaked := range []string{"poster-secret-value", "db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
+	for _, leaked := range []string{"poster-secret-value", "db-password-value", "replica-db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
 		if strings.Contains(out, leaked) {
 			t.Errorf("log output %q leaks %q", out, leaked)
 		}
 	}
-	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"secrets_provider":"ssm"`} {
+	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"database_read_replica_url_set":true`, `"database_read_replica_password_set":true`, `"secrets_provider":"ssm"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log output %q missing %q", out, want)
+		}
+	}
+	formatted := fmt.Sprint(cfg)
+	for _, leaked := range []string{"postgres://", "db-password-value", "replica-db-password-value"} {
+		if strings.Contains(formatted, leaked) {
+			t.Errorf("Config.String() output %q leaks %q", formatted, leaked)
 		}
 	}
 }
