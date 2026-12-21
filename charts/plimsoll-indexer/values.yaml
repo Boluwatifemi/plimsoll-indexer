@@ -1,0 +1,84 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/plimsoll-protocol/plimsoll-indexer
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: indexer.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+config:
+  port: "8080"
+  network: testnet
+  stellarRPCURL: https://soroban-testnet.stellar.org
+  horizonURL: https://horizon-testnet.stellar.org
+  networkPassphrase: "Test SDF Network ; September 2015"
+  coverageLedgerID: CC2QQ7R4FLPHZP7KA5AO4IASXXICTG6N4GQXCXITTEBNYQEYTYXKMN4D
+  reporterRegistryID: CCZCBR7MGSW5LGIEUQR5TU5Z7JQWBDEESB3RGPTRPMCBUMOISRPY7GOB
+  startLedger: "0"
+  corsOrigins: "*"
+  environment: production
+  ingestInterval: 10s
+  ingestWorkers: "2"
+  reporterInterval: 5s
+  postInterval: 15m
+  reconcileInterval: 15m
+  repostAfter: 6h
+  tomlInterval: 6h
+  retentionDays: "365"
+  metricsEnabled: "false"
+  enableGraphQL: "false"
+  logLevel: info
+
+# Store DATABASE_URL and any additional credentials (including
+# SUPPLY_POSTER_SECRET and DATABASE_READ_REPLICA_URL) in this Secret.
+secretEnv:
+  existingSecret: ""
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

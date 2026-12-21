@@ -1,0 +1,6 @@
+apiVersion: v2
+name: plimsoll-indexer
+description: Plimsoll indexer API and background workers
+type: application
+version: 0.1.0
+appVersion: "latest"

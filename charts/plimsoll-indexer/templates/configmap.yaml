@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "plimsoll-indexer.fullname" . }}
+  labels:
+    {{- include "plimsoll-indexer.labels" . | nindent 4 }}
+data:
+  PORT: {{ .Values.config.port | quote }}
+  NETWORK: {{ .Values.config.network | quote }}
+  STELLAR_RPC_URL: {{ .Values.config.stellarRPCURL | quote }}
+  HORIZON_URL: {{ .Values.config.horizonURL | quote }}
+  STELLAR_NETWORK_PASSPHRASE: {{ .Values.config.networkPassphrase | quote }}
+  COVERAGE_LEDGER_ID: {{ required "config.coverageLedgerID is required" .Values.config.coverageLedgerID | quote }}
+  REPORTER_REGISTRY_ID: {{ required "config.reporterRegistryID is required" .Values.config.reporterRegistryID | quote }}
+  START_LEDGER: {{ .Values.config.startLedger | quote }}
+  CORS_ORIGINS: {{ .Values.config.corsOrigins | quote }}
+  ENVIRONMENT: {{ .Values.config.environment | quote }}
+  INGEST_INTERVAL: {{ .Values.config.ingestInterval | quote }}
+  INGEST_WORKERS: {{ .Values.config.ingestWorkers | quote }}
+  REPORTER_INTERVAL: {{ .Values.config.reporterInterval | quote }}
+  POST_INTERVAL: {{ .Values.config.postInterval | quote }}
+  RECONCILE_INTERVAL: {{ .Values.config.reconcileInterval | quote }}
+  REPOST_AFTER: {{ .Values.config.repostAfter | quote }}
+  TOML_INTERVAL: {{ .Values.config.tomlInterval | quote }}
+  RETENTION_DAYS: {{ .Values.config.retentionDays | quote }}
+  METRICS_ENABLED: {{ .Values.config.metricsEnabled | quote }}
+  ENABLE_GRAPHQL: {{ .Values.config.enableGraphQL | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  SHUTDOWN_TIMEOUT: "30s"
