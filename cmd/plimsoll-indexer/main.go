@@ -184,12 +184,19 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RPCs:                   rpcClients,
 		RPCURLs:                cfg.RPCURLs,
 		Store:                  db,
+		SupplyDropDispatcher:   webhookDispatcher,
 		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
+	}
+	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
+		ingester.SupplyDropNotifier = &worker.CoverageDropNotifier{
+			SlackURL:   cfg.SlackWebhookURL,
+			DiscordURL: cfg.DiscordWebhookURL,
+		}
 	}
 	if observations != nil {
 		ingester.Metrics = observations

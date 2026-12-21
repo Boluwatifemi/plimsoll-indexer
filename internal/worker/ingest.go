@@ -15,6 +15,7 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
 
 const (
@@ -66,8 +67,10 @@ type Ingester struct {
 	// OnProgress, when set, is called after each page with the ledger the
 	// scan has reached. Reindex uses it to report progress every 1 000
 	// ledgers; normal ingestion leaves it nil.
-	OnProgress func(scannedLedger uint32)
-	Metrics    ingestMetrics
+	OnProgress           func(scannedLedger uint32)
+	Metrics              ingestMetrics
+	SupplyDropNotifier   supplyDropNotifier
+	SupplyDropDispatcher *webhook.Dispatcher
 	// Events selects the event types decoded into typed rows. Every event is
 	// still kept in raw_events, so a wider filter can be applied later with
 	// replay.
@@ -233,9 +236,14 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		if err != nil {
 			return err
 		}
+		supplyDrops, err := in.findSupplyDrops(ctx, decoded)
+		if err != nil {
+			return err
+		}
 		if err := in.Store.ApplyEvents(ctx, cursorName, resp.Cursor, resp.LatestLedger, raw, decoded); err != nil {
 			return fmt.Errorf("apply events: %w", err)
 		}
+		in.notifySupplyDrops(ctx, supplyDrops)
 		if resp.LatestLedger > 0 {
 			if resp.LatestLedger >= progress.ScannedLedger && progress.ScannedLedger > 0 {
 				metrics.IngestLagLedgers.Set(float64(resp.LatestLedger - progress.ScannedLedger))
