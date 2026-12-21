@@ -1,20 +1,17 @@
 package api
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
 func openTestStore(t *testing.T) *store.Store {
 	return nil
 }
-
-import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"testing"
-)
 
 func TestHandleGetStats(t *testing.T) {
 	store := openTestStore(t)

@@ -78,7 +78,7 @@ func TestStatsEmpty(t *testing.T) {
 	}
 }
 func TestGetStats(t *testing.T) {
-	db := openStore(t)
+	db, _ := openStore(t)
 	ctx := context.Background()
 
 	stats, err := db.GetStats(ctx)

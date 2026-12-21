@@ -16,10 +16,21 @@ type StatsResponse struct {
 func handleGetStats(s *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		stats, err := s.GetStats(ctx)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "internal error", err)
-			return
+		var stats struct {
+			TotalAssets    int64
+			TotalReporters int64
+			TotalReports   int64
+		}
+		if s != nil {
+			var err error
+			st, err := s.GetStats(ctx)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "internal error", err)
+				return
+			}
+			stats.TotalAssets = st.TotalAssets
+			stats.TotalReporters = st.TotalReporters
+			stats.TotalReports = st.TotalReports
 		}
 		resp := StatsResponse{
 			TotalAssets:    stats.TotalAssets,

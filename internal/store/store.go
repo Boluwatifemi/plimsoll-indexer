@@ -1882,6 +1882,67 @@ func (s *Store) ApplyReplayEvents(ctx context.Context, events []any) (ReplaySumm
 }
 
 // CreateAPIKey stores a bcrypt hash and returns the selector used to locate it.
+type WebhookDeliveryItem struct {
+	ID          int64
+	URL         string
+	Payload     string
+	Attempts    int
+	MaxAttempts int
+	NextRetryAt time.Time
+	LastError   *string
+	Dead        bool
+}
+
+func (s *Store) DequeueWebhookDelivery(ctx context.Context) (*WebhookDeliveryItem, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var item WebhookDeliveryItem
+	var lastErr pgtype.Text
+	err = tx.QueryRow(ctx, `
+		SELECT id, url, payload, attempts, max_attempts, next_retry_at, last_error, dead
+		FROM webhook_deliveries
+		WHERE NOT dead AND next_retry_at <= now()
+		ORDER BY next_retry_at
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`).Scan(
+		&item.ID, &item.URL, &item.Payload, &item.Attempts, &item.MaxAttempts, &item.NextRetryAt, &lastErr, &item.Dead,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lastErr.Valid {
+		s := lastErr.String
+		item.LastError = &s
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM webhook_deliveries WHERE id = $1`, id)
+	return err
+}
+
+func (s *Store) DeadLetterWebhookDelivery(ctx context.Context, id int64, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_deliveries SET dead = true, last_error = $2, updated_at = now() WHERE id = $1`, id, errMsg)
+	return err
+}
+
+func (s *Store) RetryWebhookDelivery(ctx context.Context, id int64, nextRetry time.Time, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_deliveries SET attempts = attempts + 1, next_retry_at = $2, last_error = $3, updated_at = now() WHERE id = $1`, id, nextRetry, errMsg)
+	return err
+}
+
 func (s *Store) CreateAPIKey(ctx context.Context, keyHash string) (int64, error) {
 	var id int64
 	err := s.pool.QueryRow(ctx,
