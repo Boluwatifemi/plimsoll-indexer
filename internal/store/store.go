@@ -299,17 +299,17 @@ func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {
 	if !r.ClosedAt.IsZero() {
 		closedAt = &r.ClosedAt
 	}
-	topics := r.TopicXDR
-	if topics == nil {
-		topics = []string{}
+	payloadID, err := rawEventPayloadID(ctx, tx, r)
+	if err != nil {
+		return err
 	}
 	// #283: the event is stamped with the code epoch it falls in, if the
 	// indexer knows one; otherwise the code stays NULL rather than guessed.
-	_, err := tx.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO raw_events
-		  (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version,
+		  (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version, payload_id,
 		   contract_wasm_hash, contract_version)
-		SELECT $1, $2, $3, $4, $5, $6, $7, $8, e.wasm_hash, e.version
+		SELECT $1, $2, $3, $4, $5, NULL, NULL, $6, $7, e.wasm_hash, e.version
 		FROM (SELECT 1) AS one
 		LEFT JOIN LATERAL (
 		    SELECT wasm_hash, version FROM contract_code_epochs
@@ -317,7 +317,7 @@ func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {
 		    ORDER BY starts_after DESC LIMIT 1
 		) e ON true
 		ON CONFLICT (id) DO NOTHING`,
-		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, topics, r.ValueXDR, r.ProtocolVersion)
+		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, r.ProtocolVersion, payloadID)
 	if err != nil {
 		return fmt.Errorf("save raw event %s: %w", r.ID, err)
 	}
@@ -378,8 +378,11 @@ func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int, filter sorob
 // in id order. RPC event ids are zero-padded, so id order is chain order.
 func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]soroban.RawEvent, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version
-		FROM raw_events WHERE id > $1 ORDER BY id LIMIT $2`, after, limit)
+		SELECT e.id, e.contract, e.ledger, e.closed_at, e.tx_hash,
+		       p.topics_xdr, p.value_xdr, e.protocol_version
+		FROM raw_events e
+		JOIN raw_event_payloads p ON p.id = e.payload_id
+		WHERE e.id > $1 ORDER BY e.id LIMIT $2`, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read raw events: %w", err)
 	}
