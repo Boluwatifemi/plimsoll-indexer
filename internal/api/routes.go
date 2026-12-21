@@ -1,6 +1,9 @@
 package api
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 // route is one endpoint: where it is served and how it is documented.
 //
@@ -24,7 +27,7 @@ type route struct {
 
 // routes returns the API's endpoints in the order they are documented.
 func routes() []route {
-	return []route{
+	routes := []route{
 		{
 			Method:  "GET",
 			Pattern: "/healthz",
@@ -1949,4 +1952,21 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'`,
 		},
 	}
+	v2Routes := make([]route, 0, len(routes))
+	for _, rt := range routes {
+		if !strings.HasPrefix(rt.Pattern, "/v1/") {
+			continue
+		}
+		v2 := rt
+		v2.Pattern = strings.Replace(rt.Pattern, "/v1/", "/v2/", 1)
+		v2.ServedBy = strings.Replace(rt.ServedBy, "/v1/", "/v2/", 1)
+		v2.Doc = strings.ReplaceAll(rt.Doc, "/v1/", "/v2/")
+		v2Routes = append(v2Routes, v2)
+	}
+	for i := range routes {
+		if strings.HasPrefix(routes[i].Pattern, "/v1/") {
+			routes[i].Doc = "\ndeprecated: true" + routes[i].Doc
+		}
+	}
+	return append(routes, v2Routes...)
 }

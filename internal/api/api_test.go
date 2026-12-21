@@ -1711,8 +1711,8 @@ func TestOpenAPISpec(t *testing.T) {
 		!strings.Contains(string(body), "CoverageNow:") {
 		t.Error("expected the spec to document the current coverage endpoint and its schema")
 	}
-	if strings.Count(string(body), "X-Total-Count:") != 2 {
-		t.Error("expected the spec to document X-Total-Count on both history endpoints")
+	if strings.Count(string(body), "X-Total-Count:") != 4 {
+		t.Error("expected the spec to document X-Total-Count on both history endpoints in each API version")
 	}
 }
 

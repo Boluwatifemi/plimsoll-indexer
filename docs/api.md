@@ -2,6 +2,14 @@
 
 The HTTP response schemas are defined in [`openapi.yaml`](../internal/api/openapi.yaml).
 
+## API versions
+
+The versioned API is available under both `/v1` and `/v2`. The `/v2` routes
+currently preserve `/v1` response and request behavior. Responses from `/v1`
+include `Deprecation: true` and a `Link` header with
+`rel="successor-version"` pointing to the matching `/v2` route. No removal date
+is set; a Sunset date will be announced before `/v1` is removed.
+
 ## Optional values
 
 Optional properties in API-defined response objects are always present. When a
