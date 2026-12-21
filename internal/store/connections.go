@@ -43,3 +43,24 @@ func (s *Store) CheckConnection(ctx context.Context) (ConnectionHealth, error) {
 	}
 	return h, nil
 }
+
+// WaitForWriteCapacity blocks until the primary pool has a free connection.
+// Ingestion calls it before requesting another event page so a saturated
+// database stops the producer instead of accumulating work in memory.
+func (s *Store) WaitForWriteCapacity(ctx context.Context) error {
+	const pollInterval = 100 * time.Millisecond
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		stats := s.pool.Stat()
+		if stats.MaxConns() <= 0 || stats.AcquiredConns() < stats.MaxConns() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}

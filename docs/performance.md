@@ -55,6 +55,10 @@ A page that carries no events skips the rebuild.
   others in `STELLAR_RPC_URLS`: ingestion fails over to them, it does not spread
   load across them. RPC keeps about seven days of events, so a lag that only
   grows ends in lost events.
+- **Database backpressure.** Before requesting each event page, the ingester
+  waits while every primary-pool connection is in use. This keeps RPC fetching
+  paced by database capacity instead of buffering pages in memory; cancellation
+  and shutdown interrupt the wait.
 - **`RECONCILE_INTERVAL` (15m)** reads the supply and every tier's report of
   each asset from the contract, one call at a time. With hundreds of assets,
   raise it so a pass ends well before the next is due.

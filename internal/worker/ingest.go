@@ -43,6 +43,10 @@ type eventStore interface {
 	LatestReporterReports(ctx context.Context) ([]store.ReporterLatestReport, error)
 }
 
+type writeCapacityStore interface {
+	WaitForWriteCapacity(ctx context.Context) error
+}
+
 type ingestMetrics interface {
 	SetIngestProgress(ingested, latest uint32)
 }
@@ -211,6 +215,9 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 			req.StartLedger = start
 		}
 
+		if err := in.waitForWriteCapacity(ctx); err != nil {
+			return err
+		}
 		resp, err := in.getEvents(ctx, req)
 		if err != nil {
 			// A cursor older than RPC's retention window is refused, and
@@ -287,6 +294,21 @@ func (in *Ingester) countEvents(events []any) {
 	}
 }
 
+func (in *Ingester) waitForWriteCapacity(ctx context.Context) error {
+	gate, ok := in.Store.(writeCapacityStore)
+	if !ok {
+		return nil
+	}
+	start := time.Now()
+	if err := gate.WaitForWriteCapacity(ctx); err != nil {
+		return fmt.Errorf("wait for database write capacity: %w", err)
+	}
+	if waited := time.Since(start); waited >= 100*time.Millisecond && in.Log != nil {
+		in.Log.Info("paused ingestion while database write pool was full", "waited", waited)
+	}
+	return nil
+}
+
 // RunReporters indexes reporter_set and reporter_revoked events from the
 // registry contract on their own cursor.
 //
@@ -330,6 +352,9 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 			req.StartLedger = start
 		}
 
+		if err := in.waitForWriteCapacity(ctx); err != nil {
+			return err
+		}
 		resp, err := in.getEvents(ctx, req)
 		if err != nil {
 			if cursor != "" && !recovered && outsideRetention(err) {

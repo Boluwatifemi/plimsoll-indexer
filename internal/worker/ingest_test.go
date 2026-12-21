@@ -283,6 +283,57 @@ func TestRunSkipsStaleReporterCheckWhenDisabled(t *testing.T) {
 	}
 }
 
+type blockedWriteCapacityStore struct {
+	*fakeStore
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedWriteCapacityStore) WaitForWriteCapacity(ctx context.Context) error {
+	close(s.waiting)
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRunWaitsForWriteCapacityBeforeFetchingEvents(t *testing.T) {
+	rpc := &fakeRPC{latest: 100}
+	db := &blockedWriteCapacityStore{
+		fakeStore: &fakeStore{progress: store.Progress{Cursor: "0023421401557905408-0000000000"}},
+		waiting:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	in := newIngester(rpc, db.fakeStore)
+	in.Store = db
+
+	done := make(chan error, 1)
+	go func() { done <- in.Run(context.Background()) }()
+	select {
+	case <-db.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("ingestion did not check database write capacity")
+	}
+	if len(rpc.asked) != 0 {
+		t.Fatalf("requested events while write capacity was blocked: %v", rpc.asked)
+	}
+
+	close(db.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not resume after write capacity returned")
+	}
+	if len(rpc.asked) != 1 {
+		t.Fatalf("requested %d event pages after capacity returned, want 1", len(rpc.asked))
+	}
+}
+
 // The exact refusal testnet RPC returns for a cursor that has aged out.
 var errRetention = errors.New("[-32600] startLedger must be within the ledger range: 5347200 - 5468159")
 
