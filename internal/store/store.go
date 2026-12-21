@@ -465,13 +465,7 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 			ON CONFLICT (sac) DO NOTHING`,
 			e.SAC, e.Code, e.Issuer, int64(e.Ledger), e.ClosedAt, e.ID)
 	case soroban.SupplyPosted:
-		tag, err = tx.Exec(ctx, `
-			INSERT INTO supply_snapshots
-			  (event_id, sac, amount, at_ledger, breakdown_hash, poster, posted_ledger, posted_at, tx_hash, source, protocol_version)
-			VALUES ($1, $2, $3::numeric, $4, $5, $6, $7, $8, $9, 'event', $10)
-			ON CONFLICT (event_id) DO NOTHING`,
-			e.ID, e.SAC, e.Amount.String(), int64(e.AtLedger), e.BreakdownHash, e.Poster,
-			int64(e.Ledger), e.ClosedAt, e.TxHash, e.ProtocolVersion)
+		tag, err = insertSupplySnapshot(ctx, tx, e, "event")
 		if err == nil {
 			err = confirmBreakdown(ctx, tx, e.SAC, e.BreakdownHash)
 		}
@@ -617,7 +611,7 @@ func (s *Store) EventsSince(ctx context.Context, eventID string, limit int) ([]a
 	rows, err = s.pool.Query(ctx, `
 		SELECT event_id, sac, amount::text, at_ledger, breakdown_hash, poster,
 		       posted_ledger, posted_at, tx_hash, protocol_version
-		FROM supply_snapshots
+		FROM supply_snapshot_values
 		WHERE event_id > $1 AND source = 'event'
 		ORDER BY event_id COLLATE "C" LIMIT $2`, eventID, limit)
 	if err != nil {
@@ -869,7 +863,7 @@ func (s *Store) GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset,
 func (s *Store) SupplyHistory(ctx context.Context, sac string, limit int) ([]coverage.Supply, error) {
 	return s.querySupplies(ctx, `
 		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
-		FROM supply_snapshots WHERE sac = $1
+		FROM supply_snapshot_values WHERE sac = $1
 		ORDER BY at_ledger DESC LIMIT $2`, sac, limit)
 }
 
@@ -890,7 +884,7 @@ func (s *Store) SeriesSupply(ctx context.Context, sac string, from, to time.Time
 		    ) latest_before
 		)
 		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
-		FROM supply_snapshots WHERE event_id IN (SELECT event_id FROM needed)
+		FROM supply_snapshot_values WHERE event_id IN (SELECT event_id FROM needed)
 		ORDER BY posted_at, at_ledger`, sac, from, to)
 }
 
@@ -969,7 +963,7 @@ func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (sac)
 		       sac, amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
-		FROM supply_snapshots
+		FROM supply_snapshot_values
 		WHERE sac = ANY($1)
 		ORDER BY sac, at_ledger DESC`, sacs)
 	if err != nil {
@@ -1158,7 +1152,7 @@ func (s *Store) ReportExportPage(ctx context.Context, sac string, from, to *time
 		       r.amount::text, supply.amount::text
 		FROM reserve_reports r
 		LEFT JOIN LATERAL (
-		    SELECT amount FROM supply_snapshots
+		    SELECT amount FROM supply_snapshot_values
 		    WHERE sac = r.sac AND posted_at <= r.posted_at
 		    ORDER BY posted_at DESC, posted_ledger DESC, event_id DESC
 		    LIMIT 1
@@ -1287,7 +1281,7 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 		latest_supply AS (
 			SELECT DISTINCT ON (sac) sac, amount::text AS amount, at_ledger, posted_at,
 			       breakdown_hash, poster, tx_hash, source, protocol_version
-			FROM supply_snapshots
+			FROM supply_snapshot_values
 			WHERE sac = ANY($1::text[])
 			ORDER BY sac, at_ledger DESC
 		),
@@ -2040,24 +2034,44 @@ func (s *Store) TryPostLock(ctx context.Context) (func(), error) {
 // row is marked 'chain' with an empty tx_hash and is only written when it is
 // ahead of everything stored for the asset.
 func (s *Store) SaveChainSupply(ctx context.Context, sac string, sp coverage.Supply) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO supply_snapshots
-		  (event_id, sac, amount, at_ledger, breakdown_hash, poster, posted_ledger, posted_at, tx_hash, source)
-		SELECT $1, $2, $3::numeric, $4, $5, $6, $4, $7, '', 'chain'
-		WHERE NOT EXISTS (
-		    SELECT 1 FROM supply_snapshots WHERE sac = $2 AND at_ledger >= $4
-		)
-		ON CONFLICT (event_id) DO NOTHING`,
-		chainSupplyID(sac, sp.Ledger), sac, sp.Amount.String(), int64(sp.Ledger),
-		sp.BreakdownHash, sp.Poster, sp.PostedAt)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin chain supply save: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, sac); err != nil {
+		return false, fmt.Errorf("lock supply snapshots for %s: %w", sac, err)
+	}
+	var latestLedger int64
+	err = tx.QueryRow(ctx, `
+		SELECT at_ledger FROM supply_snapshot_values
+		WHERE sac = $1 ORDER BY at_ledger DESC, event_id DESC LIMIT 1`, sac).Scan(&latestLedger)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("read latest supply snapshot for %s: %w", sac, err)
+	}
+	if err == nil && latestLedger >= int64(sp.Ledger) {
+		return false, nil
+	}
+	event := soroban.SupplyPosted{
+		Meta:          soroban.Meta{ID: chainSupplyID(sac, sp.Ledger), Ledger: sp.Ledger, ClosedAt: sp.PostedAt},
+		SAC:           sac,
+		Amount:        sp.Amount,
+		AtLedger:      sp.Ledger,
+		BreakdownHash: sp.BreakdownHash,
+		Poster:        sp.Poster,
+	}
+	tag, err := insertSupplySnapshot(ctx, tx, event, "chain")
 	if err != nil {
 		return false, fmt.Errorf("save chain supply: %w", err)
 	}
 	// The ledger holds this hash, so its breakdown backs a real snapshot.
-	if err := confirmBreakdown(ctx, s.pool, sac, sp.BreakdownHash); err != nil {
+	if err := confirmBreakdown(ctx, tx, sac, sp.BreakdownHash); err != nil {
 		return false, err
 	}
 	added := tag.RowsAffected() > 0
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit chain supply: %w", err)
+	}
 	if added {
 		if err := s.RefreshLatestCoverage(ctx); err != nil {
 			return false, err
@@ -2127,6 +2141,9 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var out PruneResult
+	if err := checkpointFirstRetainedSupply(ctx, tx, cutoff, nil); err != nil {
+		return out, err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM supply_snapshots WHERE posted_at < $1`, cutoff)
 	if err != nil {
 		return out, fmt.Errorf("prune supply snapshots: %w", err)
@@ -2231,6 +2248,9 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var out ReindexCounts
+	if err := checkpointFirstRetainedSupply(ctx, tx, nil, &from); err != nil {
+		return out, err
+	}
 	tag, err := tx.Exec(ctx, `
 		DELETE FROM supply_snapshots
 		WHERE at_ledger >= $1 OR posted_ledger >= $1`, int64(from))
