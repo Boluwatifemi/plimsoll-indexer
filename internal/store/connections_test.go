@@ -37,3 +37,23 @@ func TestCheckConnectionOnAClosedPool(t *testing.T) {
 		t.Fatal("a closed pool is reported healthy")
 	}
 }
+
+func TestIngestStreamLockCoordinatesReplicas(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	unlock, acquired, err := s.TryIngestStreamLock(ctx, "coverage")
+	if err != nil || !acquired {
+		t.Fatalf("first lock = acquired %v, err %v", acquired, err)
+	}
+	defer unlock()
+
+	_, acquired, err = s.TryIngestStreamLock(ctx, "coverage")
+	if err != nil || acquired {
+		t.Fatalf("duplicate lock = acquired %v, err %v; want busy", acquired, err)
+	}
+	otherUnlock, acquired, err := s.TryIngestStreamLock(ctx, "reporters")
+	if err != nil || !acquired {
+		t.Fatalf("independent stream lock = acquired %v, err %v", acquired, err)
+	}
+	otherUnlock()
+}

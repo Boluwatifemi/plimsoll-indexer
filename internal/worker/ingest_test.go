@@ -216,6 +216,10 @@ func (f *fakeStore) ApplyEvents(_ context.Context, name, cursor string, ledger u
 	return nil
 }
 
+func (f *fakeStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (f *fakeStore) ApplyReplayEvents(_ context.Context, events []any) (store.ReplaySummary, error) {
 	f.replayed = append(f.replayed, events)
 	return store.SummarizeReplay(events), nil
@@ -400,6 +404,10 @@ type eventTrackingStore struct {
 
 func (s *eventTrackingStore) Progress(context.Context, string) (store.Progress, error) {
 	return store.Progress{}, nil
+}
+
+func (s *eventTrackingStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
 }
 
 func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, raw []soroban.RawEvent, events []any) error {

@@ -43,3 +43,28 @@ func (s *Store) CheckConnection(ctx context.Context) (ConnectionHealth, error) {
 	}
 	return h, nil
 }
+
+// TryIngestStreamLock gives one process at a time ownership of an ingest
+// cursor. Distinct cursor names can be processed by different replicas.
+func (s *Store) TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire connection for ingest stream lock: %w", err)
+	}
+	lockName := "plimsoll:ingest:" + name
+	var acquired bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, lockName).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, false, fmt.Errorf("acquire ingest stream lock %q: %w", name, err)
+	}
+	if !acquired {
+		conn.Release()
+		return nil, false, nil
+	}
+	unlock := func() {
+		_, _ = conn.Exec(context.Background(),
+			`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockName)
+		conn.Release()
+	}
+	return unlock, true, nil
+}

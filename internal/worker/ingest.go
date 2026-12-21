@@ -40,6 +40,7 @@ type eventSource = EventSource
 type eventStore interface {
 	Progress(ctx context.Context, name string) (store.Progress, error)
 	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, raw []soroban.RawEvent, events []any) error
+	TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error)
 	LatestReporterReports(ctx context.Context) ([]store.ReporterLatestReport, error)
 }
 
@@ -167,6 +168,16 @@ func uniqueStrings(values []string) []string {
 }
 
 func (in *Ingester) runStream(ctx context.Context, cursorName string, contractIDs []string, fallback store.Progress) error {
+	unlock, acquired, err := in.Store.TryIngestStreamLock(ctx, cursorName)
+	if err != nil {
+		return fmt.Errorf("lock ingest stream %s: %w", cursorName, err)
+	}
+	if !acquired {
+		in.Log.Info("ingest stream is owned by another worker; skipping", "stream", cursorName)
+		return nil
+	}
+	defer unlock()
+
 	progress, err := in.Store.Progress(ctx, cursorName)
 	if err != nil {
 		return fmt.Errorf("read progress for %s: %w", cursorName, err)
@@ -302,6 +313,16 @@ func (in *Ingester) RunReporters(ctx context.Context) error {
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}
+	unlock, acquired, err := in.Store.TryIngestStreamLock(ctx, reporterCursorName)
+	if err != nil {
+		return fmt.Errorf("lock reporter stream: %w", err)
+	}
+	if !acquired {
+		in.Log.Info("reporter stream is owned by another worker; skipping")
+		return nil
+	}
+	defer unlock()
+
 	progress, err := in.Store.Progress(ctx, reporterCursorName)
 	if err != nil {
 		return fmt.Errorf("read reporter progress: %w", err)

@@ -198,6 +198,7 @@ progress logs to estimate the full range.
 | `GET /v1/assets/{sac}/proof?min_tier=1` | The merkle root of reserve evidence (`proof_hash`) on the asset's most recent report that carries one, with that report. `404 proof_not_found` when there is none, which is every asset until the contracts accept a proof |
 | `GET /v1/issuers?limit=50&covered=true&cursor=<opaque>` | Issuers derived from the listed assets, most assets first, each with its assets and their live coverage. `covered=true` keeps only issuers whose assets all carry a live figure at 100% or more (default limit 50, maximum 200). |
 | `GET /v1/admin/time-locked-actions?status=pending&contract=&limit=100` | Admin actions waiting out a ledger delay: today, contract upgrades proposed on the coverage ledger or the reporter registry, from their `upgrade_proposed`, `upgrade_executed` and `upgrade_cancelled` events. Pending by default (`status=executed`, `cancelled`, `superseded` or `all` for the rest), soonest first, with `ready` and `ledgers_remaining` against the latest scanned ledger. Read-only and public: every field is on chain |
+| `POST /v1/admin/reporter/{address}/suspend` | Temporarily annotate an active reporter as suspended in this indexer (admin token required); supply `suspended_until` as a future RFC3339 timestamp. This does not revoke the reporter on chain or change contract-derived coverage. |
 | `GET /v1/contracts/{contract}/versions` | The code a Plimsoll contract has run, oldest first: one epoch per `upgrade_executed` event, plus the live code read from the contract instance, each with its wasm hash and the contract's `version()` where it exports one. Every stored event carries the wasm hash and version of the epoch it falls in, or `null` when it predates every epoch the indexer knows |
 | `GET /v1/changelog` | Breaking API changes per released version, newest first |
 | `GET /v1/breakdowns/{hash}` | Exact bytes of a supply breakdown that backs an on-chain snapshot |
@@ -210,6 +211,10 @@ progress logs to estimate the full range.
 | `POST /v1/webhooks`, `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | Manage authenticated issuer TOML change subscriptions |
 | `GET /v1/webhooks/{id}/dlq`, `POST /v1/webhooks/{id}/dlq/{delivery_id}/retry` | Inspect and retry failed webhook deliveries |
 | `GET /v1/webhooks/{id}/dlq?limit=100` | Failed webhook deliveries with the latency of each attempt |
+
+Supply posting is skipped when Horizon reports an unauthorized balance for an
+asset; this is a conservative signal that issuer authorization has been
+withdrawn.
 
 Every `4xx` and `5xx` response has the same body:
 `{"code":"asset_not_listed","message":"…"}`, with an optional `details` object.
@@ -228,8 +233,11 @@ that file is malformed.
 ### Prometheus metrics
 
 Set `METRICS_ENABLED=true` to expose `GET /metrics`; it is not registered when
-disabled. The endpoint is unauthenticated, so restrict access at the network
-or reverse-proxy layer when needed.
+disabled. To export the same Prometheus metrics over OTLP/HTTP as well, set
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`); the
+exporter reads standard OpenTelemetry resource and header environment variables.
+Prometheus scraping remains available. The endpoint is unauthenticated, so
+restrict access at the network or reverse-proxy layer when needed.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |

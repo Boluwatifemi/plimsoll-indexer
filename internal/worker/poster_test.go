@@ -437,6 +437,19 @@ func TestPosterPostsZeroSnapshotForAssetWithNoHolders(t *testing.T) {
 	}
 }
 
+func TestPosterSkipsAssetWithUnauthorizedBalances(t *testing.T) {
+	b := testBreakdown("10000000", 5_469_000)
+	b.Unauthorized = "1"
+	c := &fakeContracts{supply: xdr.ScVal{Type: xdr.ScValTypeScvVoid}}
+	db := &fakeBreakdowns{}
+	if err := newPoster(&fakeHorizon{breakdown: b}, c, db).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.invoked) != 0 || len(db.saved) != 0 {
+		t.Fatalf("frozen asset side effects: invoked=%v saved=%v; want no post or breakdown", c.invoked, db.saved)
+	}
+}
+
 // TestPosterRepostsZeroSnapshotForFormerlyHeldAsset proves that an asset whose
 // supply has since dropped to zero (ErrAssetNotFound) is reposted when the
 // existing on-chain snapshot is stale. Fixes #46.

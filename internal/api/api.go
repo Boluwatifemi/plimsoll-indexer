@@ -153,6 +153,12 @@ type Server struct {
 	CoverageWebhooks     CoverageWebhookStore
 	WebhookSigningSecret string
 
+	// ReporterSuspensions enables the local reporter suspension endpoint.
+	// Suspensions are administrative metadata and never change contract state.
+	ReporterSuspensions interface {
+		SuspendReporter(context.Context, string, time.Time) error
+	}
+
 	// Changelog is the breaking-change history served at /v1/changelog. It is
 	// loaded from the hand-maintained CHANGELOG.yaml at start-up.
 	Changelog []changelog.Entry
@@ -1531,6 +1537,62 @@ func (s *Server) reporters(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
+type suspendReporterRequest struct {
+	SuspendedUntil string `json:"suspended_until"`
+}
+
+func (s *Server) suspendReporter(w http.ResponseWriter, r *http.Request) {
+	if s.ReporterSuspensions == nil || s.WebhookAdminToken == "" {
+		writeError(w, http.StatusServiceUnavailable, codeReporterSuspensionUnavailable,
+			"reporter suspension is not configured")
+		return
+	}
+	const prefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	token := ""
+	if strings.HasPrefix(auth, prefix) {
+		token = strings.TrimSpace(auth[len(prefix):])
+	}
+	if !sameToken(token, s.WebhookAdminToken) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, codeUnauthorized, "invalid admin token")
+		return
+	}
+	address := r.PathValue("address")
+	if !strkey.IsValidEd25519PublicKey(address) {
+		writeError(w, http.StatusBadRequest, codeInvalidReporterAddress,
+			"address must be a Stellar account public key")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
+	var req suspendReporterRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, codeInvalidBody,
+			"body must be a JSON object with suspended_until")
+		return
+	}
+	until, err := time.Parse(time.RFC3339, req.SuspendedUntil)
+	if err != nil || !until.After(s.Now()) {
+		writeError(w, http.StatusBadRequest, codeInvalidBody,
+			"suspended_until must be a future RFC3339 timestamp")
+		return
+	}
+	until = until.UTC()
+	if err := s.ReporterSuspensions.SuspendReporter(r.Context(), address, until); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, codeReporterNotFound, "active reporter not found")
+			return
+		}
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"address":         address,
+		"status":          "suspended",
+		"suspended_until": until.Format(time.RFC3339),
+	})
+}
+
 // coveredAssets lists only the assets whose current coverage passes the same
 // freshness and ratio checks as the contract's is_covered. The contract has no
 // defaults for min_bps and max_age, so this endpoint documents and applies its
@@ -2719,44 +2781,45 @@ const (
 // Error codes are part of the API: clients match them literally, so renaming
 // one is a breaking change.
 const (
-	codeNotFound              = "not_found"
-	codeMethodNotAllowed      = "method_not_allowed"
-	codeInvalidSAC            = "invalid_sac"
-	codeAssetNotListed        = "asset_not_listed"
-	codeInvalidBreakdownHash  = "invalid_breakdown_hash"
-	codeBreakdownNotFound     = "breakdown_not_found"
-	codeCoverageNotFound      = "coverage_not_found"
-	codeInvalidMinTier        = "invalid_min_tier"
-	codeInvalidLimit          = "invalid_limit"
-	codeInvalidDate           = "invalid_date"
-	codeInvalidOffset         = "invalid_offset"
-	codeInvalidStatus         = "invalid_status"
-	codeInvalidMinBps         = "invalid_min_bps"
-	codeInvalidMaxAge         = "invalid_max_age"
-	codeInvalidCursor         = "invalid_cursor"
-	codeInvalidTier           = "invalid_tier"
-	codeInvalidActive         = "invalid_active"
-	codeInvalidSort           = "invalid_sort"
-	codeInvalidOrder          = "invalid_order"
-	codeInvalidBody           = "invalid_body"
-	codeInvalidDateRange      = "invalid_date_range"
-	codeInvalidWebhookURL     = "invalid_webhook_url"
-	codeInvalidWebhookID      = "invalid_webhook_id"
-	codeWebhookNotFound       = "webhook_not_found"
-	codeWebhookLimitReached   = "webhook_limit_reached"
-	codeWebhookForbidden      = "webhook_forbidden"
-	codeWebhooksNotConfigured = "webhooks_not_configured"
-	codeUnauthorized          = "unauthorized"
-	codeAuthUnavailable       = "auth_unavailable"
-	codeInternal              = "internal_error"
-	codeAPIAuthNotConfigured  = "api_auth_not_configured"
-	codeDBUnavailable         = "db_unavailable"
-	codeProgressUnavailable   = "progress_unavailable"
-	codeVaultNotFound         = "vault_not_found"
-	codeInvalidIssuer         = "invalid_issuer"
-	codeIssuerTomlNotFound    = "issuer_toml_not_found"
-	codeInvalidCovered        = "invalid_covered"
-	codeInvalidIncludeDeleted = "invalid_include_deleted"
+	codeNotFound                      = "not_found"
+	codeMethodNotAllowed              = "method_not_allowed"
+	codeInvalidSAC                    = "invalid_sac"
+	codeAssetNotListed                = "asset_not_listed"
+	codeInvalidBreakdownHash          = "invalid_breakdown_hash"
+	codeBreakdownNotFound             = "breakdown_not_found"
+	codeCoverageNotFound              = "coverage_not_found"
+	codeInvalidMinTier                = "invalid_min_tier"
+	codeInvalidLimit                  = "invalid_limit"
+	codeInvalidDate                   = "invalid_date"
+	codeInvalidOffset                 = "invalid_offset"
+	codeInvalidStatus                 = "invalid_status"
+	codeInvalidMinBps                 = "invalid_min_bps"
+	codeInvalidMaxAge                 = "invalid_max_age"
+	codeInvalidCursor                 = "invalid_cursor"
+	codeInvalidTier                   = "invalid_tier"
+	codeInvalidActive                 = "invalid_active"
+	codeInvalidSort                   = "invalid_sort"
+	codeInvalidOrder                  = "invalid_order"
+	codeInvalidBody                   = "invalid_body"
+	codeInvalidDateRange              = "invalid_date_range"
+	codeInvalidWebhookURL             = "invalid_webhook_url"
+	codeInvalidWebhookID              = "invalid_webhook_id"
+	codeWebhookNotFound               = "webhook_not_found"
+	codeWebhookLimitReached           = "webhook_limit_reached"
+	codeWebhookForbidden              = "webhook_forbidden"
+	codeWebhooksNotConfigured         = "webhooks_not_configured"
+	codeUnauthorized                  = "unauthorized"
+	codeReporterSuspensionUnavailable = "reporter_suspension_unavailable"
+	codeAuthUnavailable               = "auth_unavailable"
+	codeInternal                      = "internal_error"
+	codeAPIAuthNotConfigured          = "api_auth_not_configured"
+	codeDBUnavailable                 = "db_unavailable"
+	codeProgressUnavailable           = "progress_unavailable"
+	codeVaultNotFound                 = "vault_not_found"
+	codeInvalidIssuer                 = "invalid_issuer"
+	codeIssuerTomlNotFound            = "issuer_toml_not_found"
+	codeInvalidCovered                = "invalid_covered"
+	codeInvalidIncludeDeleted         = "invalid_include_deleted"
 )
 
 func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {

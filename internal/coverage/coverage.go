@@ -112,6 +112,9 @@ type Reporter struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 	// DeletedAt is when the registry revoked the reporter; nil while active.
 	DeletedAt *time.Time `json:"deleted_at"`
+	// SuspendedUntil is a local administrative annotation and does not alter
+	// contract-derived reports or coverage.
+	SuspendedUntil *time.Time `json:"suspended_until"`
 	// Tier is the strongest reserve-report tier this reporter has posted, or 0
 	// when they have never posted a report. The registry carries a role, not a
 	// tier: a reporter's weight comes from the reports they sign.

@@ -150,6 +150,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		observations = metrics.New()
 		log.Info("Prometheus metrics enabled", "path", "/metrics")
 	}
+	if observations != nil && metrics.OTLPConfigured() {
+		otlpExporter, err := metrics.NewOTLPExporter(ctx)
+		if err != nil {
+			return fmt.Errorf("configure OpenTelemetry metrics: %w", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := otlpExporter.Shutdown(shutdownCtx); err != nil {
+				log.Error("shut down OpenTelemetry metrics", "err", err)
+			}
+		}()
+		otelLog := log.With("job", "otel-metrics")
+		otelLog.Info("OpenTelemetry metrics export enabled")
+		jobs.startEvery(ctx, "otel-metrics", time.Minute, otelLog,
+			func(ctx context.Context) error { return otlpExporter.Export(ctx, observations) })
+	} else if metrics.OTLPConfigured() {
+		log.Warn("OTLP endpoint is set but METRICS_ENABLED is false; metrics export is disabled")
+	}
 	// The gauges the API always serves at /metrics. The drift monitor fills
 	// them from the workers below.
 	gauges := metrics.NewRegistry()
@@ -398,6 +417,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		WebhookCodec:         webhookCodec,
 		CoverageWebhooks:     db,
 		WebhookSigningSecret: cfg.WebhookSigningSecret,
+		ReporterSuspensions:  db,
 		Changelog:            changes,
 		Events:               hub,
 		// Closing ctx ends live streams so shutdown does not wait on them.
