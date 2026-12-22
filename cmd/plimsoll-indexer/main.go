@@ -34,8 +34,10 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/stellartoml"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/telemetry"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/worker"
+	"go.opentelemetry.io/otel"
 )
 
 func main() {
@@ -87,6 +89,22 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	jobs := &jobGroup{}
+
+	if telemetry.TracesConfigured() {
+		traceProvider, err := telemetry.NewTraceProvider(ctx)
+		if err != nil {
+			return fmt.Errorf("configure OpenTelemetry tracing: %w", err)
+		}
+		otel.SetTracerProvider(traceProvider)
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := traceProvider.Shutdown(shutdownCtx); err != nil {
+				log.Error("shut down OpenTelemetry tracing", "err", err)
+			}
+		}()
+		log.Info("OpenTelemetry tracing enabled")
+	}
 
 	stopReload := watchLogLevelReload(ctx, loggers, config.LoadLogLevels)
 	defer stopReload()
@@ -384,7 +402,8 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
+		graphqlHandler = graphql.NewHandlerWithEvents(db, cfg.IsProduction(), hub,
+			loggers.api.With("component", "graphql"), cfg.CORSOrigins)
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")

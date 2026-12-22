@@ -11,6 +11,7 @@ import (
 	"time"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"go.opentelemetry.io/otel"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
@@ -82,7 +83,10 @@ type Ingester struct {
 }
 
 // Run pulls every available page once. Call it on a ticker.
-func (in *Ingester) Run(ctx context.Context) error {
+func (in *Ingester) Run(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.run")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	contractIDs := uniqueStrings(in.ContractIDs)
 	if len(contractIDs) == 0 {
 		return nil
@@ -309,7 +313,10 @@ func (in *Ingester) countEvents(events []any) {
 // within one ledger of registration. Writing the same event twice is
 // harmless: rows are keyed by event id and reporter changes are ordered by
 // ledger.
-func (in *Ingester) RunReporters(ctx context.Context) error {
+func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.reporters")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}

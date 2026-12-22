@@ -122,13 +122,76 @@ func (r *queryResolver) Reporters(ctx context.Context) ([]*Reporter, error) {
 	return out, nil
 }
 
+// CoverageUpdated is the resolver for the coverageUpdated field.
+func (r *subscriptionResolver) CoverageUpdated(ctx context.Context, sac string, minTier *int) (<-chan *CoverageUpdate, error) {
+	tier, err := resolveMinTier(minTier)
+	if err != nil {
+		return nil, err
+	}
+	if r.Events == nil {
+		return nil, errors.New("coverage event streaming is not configured")
+	}
+	if _, err := r.Store.GetAsset(ctx, sac); errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("asset %q is not listed", sac)
+	} else if err != nil {
+		return nil, fmt.Errorf("check subscribed asset: %w", err)
+	}
+
+	sub, ok := r.Events.Subscribe()
+	if !ok {
+		return nil, errors.New("too many event subscribers")
+	}
+	initial, err := r.coverageUpdate(ctx, sac, tier)
+	if err != nil {
+		sub.Close()
+		return nil, err
+	}
+
+	updates := make(chan *CoverageUpdate, 1)
+	updates <- initial
+	go func() {
+		defer close(updates)
+		defer sub.Close()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case event, open := <-sub.Events():
+				if !open {
+					return
+				}
+				if eventSAC(event) != sac {
+					continue
+				}
+				update, err := r.coverageUpdate(ctx, sac, tier)
+				if err != nil {
+					if r.Log != nil {
+						r.Log.Error("coverage subscription stopped after a storage error", "sac", sac, "err", err)
+					}
+					return
+				}
+				select {
+				case updates <- update:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return updates, nil
+}
+
 // Asset returns AssetResolver implementation.
 func (r *Resolver) Asset() AssetResolver { return &assetResolver{r} }
 
 // Query returns QueryResolver implementation.
 func (r *Resolver) Query() QueryResolver { return &queryResolver{r} }
 
+// Subscription returns SubscriptionResolver implementation.
+func (r *Resolver) Subscription() SubscriptionResolver { return &subscriptionResolver{r} }
+
 type (
-	assetResolver struct{ *Resolver }
-	queryResolver struct{ *Resolver }
+	assetResolver        struct{ *Resolver }
+	queryResolver        struct{ *Resolver }
+	subscriptionResolver struct{ *Resolver }
 )

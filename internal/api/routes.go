@@ -27,6 +27,57 @@ func routes() []route {
 	return []route{
 		{
 			Method:  "GET",
+			Pattern: "/livez",
+			Handle:  (*Server).liveness,
+			Doc: `
+summary: Process liveness probe
+description: >
+  Confirms the HTTP process is running. It does not check dependencies, so a
+  database outage does not cause an orchestrator to restart the process.
+operationId: livenessProbe
+responses:
+  '200':
+    description: Process is running
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/readyz",
+			Handle:  (*Server).readiness,
+			Doc: `
+summary: Service readiness probe
+description: >
+  Confirms the service can use its database. The check is bounded to 2 seconds.
+operationId: readinessProbe
+responses:
+  '200':
+    description: Service can accept requests
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+          required: [status]
+  '503':
+    description: Database is unavailable
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/healthz",
 			Handle:  (*Server).health,
 			Doc: `

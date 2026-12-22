@@ -2,9 +2,11 @@ package graphql
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
 )
 
 // Reader is what the GraphQL resolvers need from storage.
@@ -20,8 +22,10 @@ type Reader interface {
 
 // Resolver is the dependency injection root for the generated schema.
 type Resolver struct {
-	Store Reader
-	Now   func() time.Time
+	Store  Reader
+	Now    func() time.Time
+	Events *events.Hub
+	Log    *slog.Logger
 }
 
 func (r *Resolver) now() time.Time {

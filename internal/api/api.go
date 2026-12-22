@@ -246,6 +246,10 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) compress(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		cw := &compressionWriter{
 			ResponseWriter: w,
 			encoding:       acceptedEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ",")),

@@ -176,6 +176,8 @@ progress logs to estimate the full range.
 
 | Method and path | Returns |
 | --- | --- |
+| `GET /livez` | Kubernetes liveness probe; confirms the process is running without checking dependencies |
+| `GET /readyz` | Kubernetes readiness probe; returns `503` when Postgres is unavailable |
 | `GET /healthz` | `{status, ingested_to_ledger, last_event_ledger, last_event_at, last_event_age_seconds}` |
 | `GET /healthz/db` | Whether Postgres answers, how long it took (`latency_ms`) and the connection `pool`. Independent of ingest progress; `503 db_unavailable` after 2 seconds without an answer |
 | `GET /metrics` | Prometheus gauges: `plimsoll_rpc_last_seen_ledger` per RPC endpoint and `plimsoll_rpc_ledger_drift_ledgers`, the spread between them |
@@ -207,7 +209,7 @@ progress logs to estimate the full range.
 | `DELETE /v1/coverage-webhooks/{id}` | Remove a registration and its delivery log (admin token required) |
 | `GET /v1/breakdowns/{hash}` | Exact bytes of a supply breakdown |
 | `GET /v1/events` | `text/event-stream` of `asset_listed`, `supply_posted` and `reserve_posted`, for clients that would otherwise poll |
-| `POST /graphql` | Optional GraphQL endpoint. Off unless `ENABLE_GRAPHQL=true`; introspection is disabled when `ENVIRONMENT=production`. |
+| `POST /graphql`, WebSocket `/graphql` | Optional GraphQL endpoint. Off unless `ENABLE_GRAPHQL=true`; introspection is disabled when `ENVIRONMENT=production`. |
 | `POST /v1/webhooks`, `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` | Manage authenticated issuer TOML change subscriptions |
 | `GET /v1/webhooks/{id}/dlq`, `POST /v1/webhooks/{id}/dlq/{delivery_id}/retry` | Inspect and retry failed webhook deliveries |
 | `GET /v1/webhooks/{id}/dlq?limit=100` | Failed webhook deliveries with the latency of each attempt |
@@ -238,6 +240,14 @@ disabled. To export the same Prometheus metrics over OTLP/HTTP as well, set
 exporter reads standard OpenTelemetry resource and header environment variables.
 Prometheus scraping remains available. The endpoint is unauthenticated, so
 restrict access at the network or reverse-proxy layer when needed.
+
+### OpenTelemetry worker traces
+
+Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (or the shared
+`OTEL_EXPORTER_OTLP_ENDPOINT`) to export ingest, reporter-ingest, and supply
+poster run spans over OTLP/HTTP. The exporter also reads the standard
+OpenTelemetry headers and resource environment variables. Tracing is disabled
+when no endpoint is configured and does not require `METRICS_ENABLED`.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -353,6 +363,12 @@ curl localhost:8080/graphql \
 `assets(minTier: 3)` filters coverage by tier, and `coverage(minTier: ...)` on
 an individual asset overrides it. Introspection is available in development
 but disabled when `ENVIRONMENT=production`.
+
+Clients can subscribe over WebSocket using the `graphql-transport-ws`
+subprotocol. `coverageUpdated(sac: "...", minTier: 1)` sends the current
+coverage snapshot first, then an update after each ingested supply snapshot or
+reserve report for that asset. Configure `CORS_ORIGINS` to include browser
+origins that should be allowed to connect.
 
 ### Reindexing from a ledger
 

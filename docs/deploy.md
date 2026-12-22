@@ -2,7 +2,10 @@
 
 The indexer is a single HTTP service that also runs its ingest, reconcile,
 stellar.toml and (optionally) supply-posting workers. It listens on `PORT`
-(default `8080`) and serves `GET /healthz`. Use a persistent Postgres database:
+(default `8080`) and serves `GET /healthz`. For Kubernetes, use `/livez` as the
+liveness probe and `/readyz` as the readiness probe. Liveness checks only that
+the process is responding; readiness checks Postgres with a 2-second timeout.
+Use a persistent Postgres database:
 the service applies schema migrations at startup, and the database holds the
 event history and exact supply-breakdown bytes.
 
@@ -116,6 +119,12 @@ Railway-specific notes:
 - Railway plan names, trial credits and usage limits change. Confirm the
   current [Railway plans](https://railway.com/pricing) and database-volume
   persistence before relying on a no-cost deployment.
+
+For Terraform-managed production resources, use the provider-specific
+[Render module](../deploy/terraform/render/) or
+[Railway module](../deploy/terraform/railway/). Both configure `/readyz` as
+their service health check and keep credentials out of checked-in Terraform
+files; secure the Terraform state because it contains sensitive values.
 
 ## Setting demo and runtime secrets
 

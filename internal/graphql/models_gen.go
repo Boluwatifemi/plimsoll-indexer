@@ -21,6 +21,11 @@ type Coverage struct {
 	DocURI           string    `json:"docUri"`
 }
 
+type CoverageUpdate struct {
+	Sac      string    `json:"sac"`
+	Coverage *Coverage `json:"coverage,omitempty"`
+}
+
 type Query struct {
 }
 
@@ -42,6 +47,9 @@ type Reporter struct {
 	Role      string    `json:"role"`
 	Name      string    `json:"name"`
 	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+type Subscription struct {
 }
 
 type Supply struct {

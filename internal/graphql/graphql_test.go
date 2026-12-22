@@ -7,10 +7,14 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/events"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
@@ -229,5 +233,87 @@ func TestGraphQLMethodNotAllowedWithoutTransport(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("DELETE /graphql returned 200: %s", rec.Body.String())
+	}
+}
+
+func TestCoverageSubscriptionSendsInitialAndLiveUpdates(t *testing.T) {
+	supply := &coverage.Supply{
+		Amount: big.NewInt(10_000_000_000), Ledger: 100, PostedAt: testNow,
+		BreakdownHash: "hash", Poster: "GPOSTER", TxHash: "tx", Source: "event",
+	}
+	report := coverage.Report{
+		Tier: coverage.TierIssuerSigned, Amount: big.NewInt(10_200_000_000),
+		AsOf: testNow, PostedAt: testNow, Reporter: "GISS", DocHash: "doc",
+		DocURI: "https://x", Source: "event",
+	}
+	reader := &fakeReader{
+		assets:  []coverage.Asset{{SAC: testSAC}},
+		supply:  map[string]*coverage.Supply{testSAC: supply},
+		reports: map[string]map[uint32]coverage.Report{testSAC: {report.Tier: report}},
+	}
+	hub := events.NewHub(2)
+	server := httptest.NewServer(NewHandlerWithEvents(reader, false, hub, nil, []string{"https://app.example"}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, handshake, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &websocket.DialOptions{
+		Subprotocols: []string{"graphql-transport-ws"},
+		HTTPHeader:   http.Header{"Origin": []string{"https://app.example"}},
+	})
+	if handshake != nil && handshake.Body != nil {
+		defer handshake.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+
+	writeWSMessage(t, ctx, conn, `{"type":"connection_init"}`)
+	if message := readWSMessage(t, conn); message["type"] != "connection_ack" {
+		t.Fatalf("connection response = %v", message)
+	}
+	writeWSMessage(t, ctx, conn, `{"id":"1","type":"subscribe","payload":{"query":"subscription { coverageUpdated(sac: \"`+testSAC+`\") { sac coverage { bps } } }"}}`)
+	assertSubscriptionCoverage(t, readWSMessage(t, conn), 10_200)
+
+	supply.Amount = big.NewInt(20_000_000_000)
+	hub.Publish([]any{soroban.SupplyPosted{SAC: "COTHER"}})
+	hub.Publish([]any{soroban.SupplyPosted{SAC: testSAC}})
+	assertSubscriptionCoverage(t, readWSMessage(t, conn), 5_100)
+}
+
+func writeWSMessage(t *testing.T, ctx context.Context, conn *websocket.Conn, body string) {
+	t.Helper()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(body)); err != nil {
+		t.Fatalf("write websocket message: %v", err)
+	}
+}
+
+func readWSMessage(t *testing.T, conn *websocket.Conn) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, body, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read websocket message: %v", err)
+	}
+	var message map[string]any
+	if err := json.Unmarshal(body, &message); err != nil {
+		t.Fatalf("decode websocket message %q: %v", body, err)
+	}
+	return message
+}
+
+func assertSubscriptionCoverage(t *testing.T, message map[string]any, wantBPS float64) {
+	t.Helper()
+	if message["type"] != "next" {
+		t.Fatalf("subscription message = %v, want next", message)
+	}
+	payload := message["payload"].(map[string]any)
+	data := payload["data"].(map[string]any)
+	update := data["coverageUpdated"].(map[string]any)
+	coverage := update["coverage"].(map[string]any)
+	if update["sac"] != testSAC || coverage["bps"] != wantBPS {
+		t.Fatalf("coverage update = %v, want sac %s and %v bps", update, testSAC, wantBPS)
 	}
 }
