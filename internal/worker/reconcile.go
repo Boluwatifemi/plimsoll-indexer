@@ -51,7 +51,10 @@ type Reconciler struct {
 	Store              reconcileStore
 	LedgerID           string
 	ReporterRegistryID string
-	Log                *slog.Logger
+	// Events is the ingest filter. State whose events are filtered out is not
+	// recovered: those rows are missing on purpose.
+	Events soroban.EventFilter
+	Log    *slog.Logger
 }
 
 // Tiers are checked in full because a report can be posted at any of them.
@@ -73,8 +76,10 @@ func (rc *Reconciler) Run(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", a.Code, err))
 		}
 	}
-	if err := rc.reconcileReporters(ctx); err != nil {
-		errs = append(errs, err)
+	if rc.Events.Allows(soroban.EventReporterSet) || rc.Events.Allows(soroban.EventStakeChanged) {
+		if err := rc.reconcileReporters(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -85,6 +90,18 @@ func (rc *Reconciler) reconcileOne(ctx context.Context, sac, code string) error 
 		return err
 	}
 
+	if rc.Events.Allows(soroban.EventSupplyPosted) {
+		if err := rc.reconcileSupply(ctx, sac, code, sacVal); err != nil {
+			return err
+		}
+	}
+	if rc.Events.Allows(soroban.EventReservePosted) {
+		return rc.reconcileReports(ctx, sac, code, sacVal)
+	}
+	return nil
+}
+
+func (rc *Reconciler) reconcileSupply(ctx context.Context, sac, code string, sacVal xdr.ScVal) error {
 	res, err := rc.Invoker.Read(ctx, rc.LedgerID, "get_supply", []xdr.ScVal{sacVal})
 	if err != nil {
 		return fmt.Errorf("get_supply: %w", err)
@@ -109,7 +126,10 @@ func (rc *Reconciler) reconcileOne(ctx context.Context, sac, code string) error 
 				"code", code, "at_ledger", state.Ledger, "posted_at", state.Timestamp)
 		}
 	}
+	return nil
+}
 
+func (rc *Reconciler) reconcileReports(ctx context.Context, sac, code string, sacVal xdr.ScVal) error {
 	var errs []error
 	for _, tier := range reconciledTiers {
 		res, err := rc.Invoker.Read(ctx, rc.LedgerID, "get_report", []xdr.ScVal{sacVal, soroban.U32Val(tier)})
@@ -170,7 +190,8 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 	}
 
 	var errs []error
-	stakes := true
+	stakes := rc.Events.Allows(soroban.EventStakeChanged)
+	reporters := rc.Events.Allows(soroban.EventReporterSet)
 	for addr := range seen {
 		addrVal, err := soroban.AddressVal(addr)
 		if err != nil {
@@ -197,6 +218,9 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 			} else if err != nil {
 				errs = append(errs, err)
 			}
+		}
+		if !reporters {
+			continue
 		}
 		if state != nil {
 			metadataVal, err := rc.Invoker.Read(ctx, rc.ReporterRegistryID, "get_reporter_metadata", []xdr.ScVal{addrVal})

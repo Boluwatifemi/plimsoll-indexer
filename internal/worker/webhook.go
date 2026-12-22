@@ -44,7 +44,9 @@ type WebhookStore interface {
 //
 // Alerts are queued in coverage_webhook_deliveries and sent as JSON POSTs signed with
 // HMAC-SHA256 under Secret. A delivery is retried with exponential backoff
-// until it succeeds or has been attempted webhookMaxAttempts times.
+// until it succeeds or has been attempted webhookMaxAttempts times. Each webhook
+// receives its alerts in the order they were raised: later ones wait while an
+// earlier one is being retried.
 type WebhookNotifier struct {
 	Store  WebhookStore
 	Secret string
@@ -119,10 +121,19 @@ func (n *WebhookNotifier) deliver(ctx context.Context) error {
 		return fmt.Errorf("list due webhook deliveries: %w", err)
 	}
 	var errs []error
+	// Webhooks whose delivery failed in this pass: their later ones must wait.
+	blocked := map[int64]bool{}
 	for _, d := range due {
+		if blocked[d.WebhookID] {
+			continue
+		}
 		status, errMsg, ok := n.post(ctx, d)
 		nextAt := n.now().Add(n.backoff(d.Attempts + 1))
+		// After its last attempt a delivery is given up, and no longer blocks.
+		blocked[d.WebhookID] = !ok && d.Attempts+1 < webhookMaxAttempts
 		if err := n.Store.RecordCoverageWebhookAttempt(ctx, d.ID, status, errMsg, ok, nextAt); err != nil {
+			// Still queued as it was, so it will be sent again before later ones.
+			blocked[d.WebhookID] = true
 			errs = append(errs, fmt.Errorf("record webhook delivery %d: %w", d.ID, err))
 			continue
 		}

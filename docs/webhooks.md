@@ -152,6 +152,14 @@ failure it remains available with the latest error and an updated attempt
 count. The list endpoint accepts an optional `limit` query parameter (1-1000,
 default 100).
 
+## Delivery order
+
+A destination receives events in the order the indexer emitted them: retries of
+one event finish before the next is sent. The exception is an event that
+exhausted its retries. Later events do not wait for it, so when it is retried
+from the queue it arrives late. Compare `occurred_at`, which keeps the original
+time, before letting an event replace newer state.
+
 ## Inspect failed deliveries
 
 Every delivery attempt is recorded with the HTTP status, any error, and

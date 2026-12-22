@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -88,8 +89,15 @@ func (f *fakeWebhookStore) EnqueueCoverageWebhookDelivery(_ context.Context, web
 
 func (f *fakeWebhookStore) DueCoverageWebhookDeliveries(_ context.Context, limit, maxAttempts int) ([]coverage.WebhookDelivery, error) {
 	var out []coverage.WebhookDelivery
+	waiting := map[int64]bool{} // webhooks with an earlier delivery in backoff
 	for _, d := range f.deliveries {
-		if d.delivered || d.attempts >= maxAttempts || d.nextAt.After(f.clock()) {
+		if d.delivered || d.attempts >= maxAttempts {
+			continue
+		}
+		if d.nextAt.After(f.clock()) {
+			waiting[d.webhookID] = true
+		}
+		if waiting[d.webhookID] {
 			continue
 		}
 		var url string
@@ -356,5 +364,92 @@ func TestWebhookNotifierIgnoresUnknownCoverage(t *testing.T) {
 	}
 	if len(store.deliveries) != 0 {
 		t.Fatalf("queued %d deliveries with no coverage, want 0", len(store.deliveries))
+	}
+}
+
+// alertsReceived returns the bps of every alert a receiver was sent, in order.
+func alertsReceived(t *testing.T, r *webhookReceiver) []uint32 {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []uint32
+	for _, body := range r.bodies {
+		var p webhookPayload
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p.Bps)
+	}
+	return out
+}
+
+// Alerts reach a webhook in the order the drops happened, also when an earlier
+// one needs retries, and a failing receiver does not hold up the others (#367).
+func TestWebhookNotifierDeliversInEmissionOrder(t *testing.T) {
+	flaky, flakyRec := newWebhookReceiver(http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK)
+	defer flaky.Close()
+	healthy, healthyRec := newWebhookReceiver()
+	defer healthy.Close()
+
+	now := webhookNow
+	store := newFakeWebhookStore(now)
+	store.hooks = []coverage.Webhook{
+		{ID: 1, URL: flaky.URL, SAC: webhookSAC, MinBps: 9_500, MinTier: 1},
+		{ID: 2, URL: healthy.URL, SAC: webhookSAC, MinBps: 9_500, MinTier: 1},
+	}
+	n := testNotifier(store, "s", &now)
+	run := func() {
+		t.Helper()
+		if err := n.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Three drops, each followed by a recovery that re-arms the webhook, all
+	// before the first alert's one-minute backoff has passed.
+	for _, bps := range []uint32{9_000, 8_000, 7_000} {
+		droppingCoverage(store, bps)
+		run()
+		droppingCoverage(store, 10_000)
+		run()
+		now = now.Add(10 * time.Second)
+	}
+	if got := alertsReceived(t, flakyRec); !slices.Equal(got, []uint32{9_000}) {
+		t.Fatalf("during the first alert's backoff the flaky webhook got %v, want only the first alert", got)
+	}
+	if got := alertsReceived(t, healthyRec); !slices.Equal(got, []uint32{9_000, 8_000, 7_000}) {
+		t.Fatalf("healthy webhook got %v, want every alert in order", got)
+	}
+
+	for range 5 {
+		now = now.Add(5 * time.Minute)
+		run()
+	}
+	if got := alertsReceived(t, flakyRec); !slices.Equal(got, []uint32{9_000, 9_000, 9_000, 8_000, 7_000}) {
+		t.Fatalf("flaky webhook got %v, want the first alert until accepted, then the others in order", got)
+	}
+}
+
+// An alert that runs out of attempts is given up, and the next one is sent.
+func TestWebhookNotifierContinuesAfterAnExhaustedAlert(t *testing.T) {
+	srv, rec := newWebhookReceiver(500, 500, 500, 500, 500, http.StatusOK)
+	defer srv.Close()
+	now := webhookNow
+	store := newFakeWebhookStore(now)
+	store.hooks = []coverage.Webhook{{ID: 1, URL: srv.URL, SAC: webhookSAC, MinBps: 9_500, MinTier: 1}}
+	n := testNotifier(store, "s", &now)
+	for _, bps := range []uint32{9_000, 10_000, 8_000, 10_000} {
+		droppingCoverage(store, bps)
+		if err := n.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 6 {
+		now = now.Add(time.Hour)
+		if err := n.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := alertsReceived(t, rec); !slices.Equal(got, []uint32{9_000, 9_000, 9_000, 9_000, 9_000, 8_000}) {
+		t.Fatalf("got %v, want five attempts at the first alert, then the second", got)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/xdr"
+	"go.opentelemetry.io/otel"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/horizon"
@@ -218,7 +219,10 @@ func (p *Poster) crossCheck(ctx context.Context, b horizon.Breakdown, code, issu
 // seconds, so a second look is often enough for the two to line up.
 const crossCheckAttempts = 2
 
-func (p *Poster) Run(ctx context.Context) error {
+func (p *Poster) Run(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "poster.run")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	if p.Lock != nil {
 		unlock, err := p.Lock.TryPostLock(ctx)
 		if errors.Is(err, store.ErrLockNotAcquired) {
@@ -277,6 +281,16 @@ func (p *Poster) postOne(ctx context.Context, sac, code, issuer string) error {
 		b = zeroBreakdown(code, issuer)
 	} else if err != nil {
 		return err
+	}
+
+	unauthorized, err := horizon.ParseAmount(b.Unauthorized)
+	if err != nil {
+		return fmt.Errorf("parse unauthorized supply: %w", err)
+	}
+	if unauthorized.Sign() > 0 {
+		p.Log.Warn("asset has unauthorized balances; skipping supply post",
+			"code", code, "issuer", issuer, "sac", sac, "unauthorized_amount", unauthorized.String())
+		return nil
 	}
 
 	// The ledger in the breakdown is the one Horizon read the balances at. It

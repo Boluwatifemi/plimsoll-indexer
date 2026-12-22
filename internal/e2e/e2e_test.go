@@ -170,6 +170,10 @@ func (m *memStore) Progress(context.Context, string) (store.Progress, error) {
 	return m.progress, nil
 }
 
+func (*memStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (m *memStore) ApplyEvents(_ context.Context, _, cursor string, ledger uint32, _ []soroban.RawEvent, events []any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

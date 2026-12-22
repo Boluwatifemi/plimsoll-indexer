@@ -82,7 +82,9 @@ func (s *Store) EnqueueCoverageWebhookDelivery(ctx context.Context, webhookID in
 }
 
 // DueCoverageWebhookDeliveries returns undelivered deliveries that are due and have
-// attempts left, oldest first.
+// attempts left, in the order they were queued. A delivery waits while an
+// earlier one to the same webhook still has a retry ahead of it, so a webhook
+// never sees its alerts out of order.
 func (s *Store) DueCoverageWebhookDeliveries(ctx context.Context, limit, maxAttempts int) ([]coverage.WebhookDelivery, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT d.id, d.webhook_id, w.url, d.payload, d.attempts
@@ -91,7 +93,13 @@ func (s *Store) DueCoverageWebhookDeliveries(ctx context.Context, limit, maxAtte
 		WHERE d.delivered_at IS NULL
 		  AND d.attempts < $1
 		  AND d.next_attempt_at <= now()
-		ORDER BY d.next_attempt_at, d.id
+		  AND NOT EXISTS (
+		      SELECT 1 FROM coverage_webhook_deliveries earlier
+		      WHERE earlier.webhook_id = d.webhook_id AND earlier.id < d.id
+		        AND earlier.delivered_at IS NULL
+		        AND earlier.attempts < $1
+		        AND earlier.next_attempt_at > now())
+		ORDER BY d.id
 		LIMIT $2`, maxAttempts, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list due coverage webhook deliveries: %w", err)

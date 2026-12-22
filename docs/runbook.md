@@ -27,6 +27,9 @@ tick; it does not stop the process. The process exits non-zero if the
 environment fails validation, the database cannot be opened, or the HTTP server
 fails.
 
+For deployments with many assets or heavy traffic, see the
+[performance tuning guide](performance.md).
+
 ## Configuration
 
 Required: `DATABASE_URL`, `COVERAGE_LEDGER_ID`, `REPORTER_REGISTRY_ID`. Before
@@ -68,6 +71,7 @@ documented below and prints a table of variable, expected type, current value
 | `LOG_LEVEL_INGEST` | `LOG_LEVEL` | Log level override for the event ingester (`ingest`). Reloaded on `SIGHUP`. |
 | `KEEP_AWAKE_URL` | derived | `none` disables; otherwise `$RENDER_EXTERNAL_URL/healthz` on Render. |
 | `REPORTER_INTERVAL` | `5s` | How often registry reporter events are polled on their own cursor, so a registration reaches `/v1/reporters` within about one ledger. |
+| `INGEST_EVENT_TYPES` | empty (all) | Comma-separated event types to index. The rest stay in `raw_events` only; see "Indexing only some event types" in the README. |
 | `HTTP_KEEPALIVE_TIMEOUT` | `90s` | How long an idle HTTP/2 connection to Horizon or Soroban RPC is kept open for reuse. |
 
 Intervals use Go duration syntax (`10s`, `15m`, `6h`).
@@ -115,7 +119,10 @@ Containers: `docker compose up --build` (Postgres on host port 54329, indexer on
 Pending schema migrations (`internal/store/migrations/`) are applied on start,
 under an advisory lock, so deploying a new version needs no separate migration
 step and several instances can start at once. `schema_migrations` records the
-version each database is at. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
+version each database is at. To see what a new version will change first, run its
+binary with `migrate -dry-run`: it prints the pending migrations and their SQL
+in a read-only transaction. It does not run them, so it cannot tell whether one
+would fail on the data or how long it would take. Stop with `SIGINT` or `SIGTERM`: HTTP requests and
 jobs in flight get up to `SHUTDOWN_TIMEOUT` (30s) to end. A supply post in
 flight is cancelled rather than finished, so on an instance that posts follow
 [Drain and restart the supply poster](runbook-poster-drain.md).
@@ -142,6 +149,21 @@ schema is `ErrorResponse` in `internal/api/openapi.yaml`.
   instead. The keep-alive workflow fails when it exceeds 28800 (8 hours), which
   is the repost interval plus slack. `last_event_age_seconds` is absent until
   the first event is stored.
+
+`GET /healthz/db` checks only the Postgres connection, so it tells a database
+problem from an ingest problem:
+
+```json
+{"status":"ok","latency_ms":0.412,
+ "pool":{"max_connections":8,"open_connections":3,"in_use_connections":1,"idle_connections":2}}
+```
+
+It answers `503 db_unavailable` when the query fails or takes over 2 seconds,
+with `latency_ms` and `pool` under `details`; the cause is in the logs.
+`in_use_connections` equal to `max_connections` means the pool is exhausted.
+
+With `INGEST_EVENT_TYPES` set, `last_event_age_seconds` on `/healthz` counts
+only the selected types.
 
 Other checks:
 

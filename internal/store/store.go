@@ -303,9 +303,19 @@ func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {
 	if topics == nil {
 		topics = []string{}
 	}
+	// #283: the event is stamped with the code epoch it falls in, if the
+	// indexer knows one; otherwise the code stays NULL rather than guessed.
 	_, err := tx.Exec(ctx, `
-		INSERT INTO raw_events (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO raw_events
+		  (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version,
+		   contract_wasm_hash, contract_version)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, e.wasm_hash, e.version
+		FROM (SELECT 1) AS one
+		LEFT JOIN LATERAL (
+		    SELECT wasm_hash, version FROM contract_code_epochs
+		    WHERE contract = $2 AND starts_after < $1
+		    ORDER BY starts_after DESC LIMIT 1
+		) e ON true
 		ON CONFLICT (id) DO NOTHING`,
 		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, topics, r.ValueXDR, r.ProtocolVersion)
 	if err != nil {
@@ -331,7 +341,7 @@ type ReplayStats struct {
 //
 // An event the decoder rejects stops the replay with its id; the batches
 // before it stay applied.
-func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats, error) {
+func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int, filter soroban.EventFilter) (ReplayStats, error) {
 	if batchSize <= 0 {
 		batchSize = 500
 	}
@@ -347,7 +357,7 @@ func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats
 		}
 		decoded := make([]any, 0, len(batch))
 		for _, r := range batch {
-			ev, err := soroban.Decode(r.Info())
+			ev, err := filter.Decode(r.Info())
 			if err != nil {
 				return stats, fmt.Errorf("replay: %w", err)
 			}
@@ -389,6 +399,25 @@ func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// SuspendReporter records an indexer-local suspension until until. It does not
+// change the reporter's on-chain registration or the contract's coverage.
+func (s *Store) SuspendReporter(ctx context.Context, address string, until time.Time) error {
+	tag, err := s.pool.Exec(ctx, `
+		INSERT INTO reporter_suspensions (address, suspended_until)
+		SELECT address, $2 FROM reporters
+		WHERE address = $1 AND active = true
+		ON CONFLICT (address) DO UPDATE
+		SET suspended_until = EXCLUDED.suspended_until, updated_at = now()`,
+		address, until.UTC())
+	if err != nil {
+		return fmt.Errorf("suspend reporter: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) applyDecoded(ctx context.Context, events []any) error {
@@ -438,6 +467,16 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	var tag pgconn.CommandTag
 	var err error
 	switch e := ev.(type) {
+	case soroban.ReportDisputed:
+		tag, err = applyReportDisputed(ctx, tx, e)
+	case soroban.DisputeResolved:
+		tag, err = applyDisputeResolved(ctx, tx, e)
+	case soroban.AssetGroupSet:
+		tag, err = applyAssetGroupSet(ctx, tx, e)
+	case soroban.AssetGroupRemoved:
+		tag, err = applyAssetGroupRemoved(ctx, tx, e)
+	case soroban.GroupCoverageUpdated:
+		tag, err = applyGroupCoverage(ctx, tx, e)
 	case soroban.AssetListed:
 		tag, err = tx.Exec(ctx, `
 			INSERT INTO assets (sac, code, issuer, listed_ledger, listed_at, event_id)
@@ -516,9 +555,26 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	case soroban.ThresholdsUpdated:
 		// Acknowledged idempotently; there is no table for it yet.
 		return false, nil
+	case soroban.UpgradeProposed:
+		tag, err = applyUpgradeProposed(ctx, tx, e)
+	case soroban.UpgradeExecuted:
+		tag, err = applyUpgradeExecuted(ctx, tx, e)
+	case soroban.UpgradeCancelled:
+		tag, err = applyUpgradeCancelled(ctx, tx, e)
 	}
 	if err != nil {
 		return false, fmt.Errorf("apply %T: %w", ev, err)
+	}
+	if e, ok := ev.(soroban.ReservePosted); ok {
+		if err := saveProofHash(ctx, tx, e); err != nil {
+			return false, err
+		}
+		// #284: the diversity row always includes the newest report.
+		if tag.RowsAffected() > 0 {
+			if err := refreshDiversity(ctx, tx, e.SAC); err != nil {
+				return false, err
+			}
+		}
 	}
 	return tag.RowsAffected() > 0, nil
 }
@@ -805,6 +861,28 @@ func (s *Store) GetAsset(ctx context.Context, sac string) (coverage.Asset, error
 		return a, ErrNotFound
 	}
 	return a, err
+}
+
+// GetAssets returns the listed assets among sacs, in no particular order.
+func (s *Store) GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset, error) {
+	defer measureQuery("get_assets")()
+	rows, err := s.pool.Query(ctx, `SELECT `+assetCols+` FROM assets WHERE sac = ANY($1)`, sacs)
+	if err != nil {
+		return nil, fmt.Errorf("query assets: %w", err)
+	}
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan asset: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read assets: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) SupplyHistory(ctx context.Context, sac string, limit int) ([]coverage.Supply, error) {
@@ -1366,8 +1444,11 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.address, r.role, r.name, COALESCE(r.display_name, r.name), r.website_uri, r.contact_hash,
 		       r.active, r.updated_at, r.deleted_at, r.reputation_score, r.expires_at,
+		       rs.suspended_until,
 		       COALESCE(agg.tier, 0), COALESCE(agg.asset_count, 0), COALESCE(agg.report_count, 0)
 		FROM reporters r
+		LEFT JOIN reporter_suspensions rs
+		  ON rs.address = r.address AND rs.suspended_until > now()
 		LEFT JOIN (
 		    SELECT reporter, MAX(tier) AS tier,
 		           COUNT(DISTINCT sac) AS asset_count,
@@ -1388,6 +1469,7 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 		var assetCount, reportCount int64
 		if err := rows.Scan(&r.Address, &role, &r.Name, &r.DisplayName, &r.WebsiteURI, &r.ContactHash,
 			&r.Active, &r.UpdatedAt, &r.DeletedAt, &r.ReputationScore, &r.ExpiresAt,
+			&r.SuspendedUntil,
 			&tier, &assetCount, &reportCount); err != nil {
 			return nil, fmt.Errorf("scan reporter: %w", err)
 		}
@@ -1396,44 +1478,6 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 		r.AssetCount = int(assetCount)
 		r.ReportCount = int(reportCount)
 		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// Disputes returns one asset's disputes newest-opened first. An empty status
-// returns both open and resolved disputes. The caller asks for limit+1 rows to
-// learn whether another page exists.
-func (s *Store) Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT sac, reporter, disputer, status, resolution, report_as_of,
-		       hold_until_ledger, opened_ledger, opened_at, resolved_ledger, resolved_at, tx_hash
-		FROM disputes
-		WHERE sac = $1 AND ($2 = '' OR status = $2)
-		ORDER BY opened_at DESC, id DESC
-		LIMIT $3 OFFSET $4`, sac, status, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []coverage.Dispute
-	for rows.Next() {
-		var d coverage.Dispute
-		var holdUntil, openedLedger int64
-		var resolvedLedger *int64
-		var resolvedAt *time.Time
-		if err := rows.Scan(&d.SAC, &d.Reporter, &d.Disputer, &d.Status, &d.Resolution,
-			&d.ReportAsOf, &holdUntil, &openedLedger, &d.OpenedAt,
-			&resolvedLedger, &resolvedAt, &d.TxHash); err != nil {
-			return nil, err
-		}
-		d.HoldUntilLedger = uint32(holdUntil)
-		d.OpenedLedger = uint32(openedLedger)
-		if resolvedLedger != nil {
-			ledger := uint32(*resolvedLedger)
-			d.ResolvedLedger = &ledger
-		}
-		d.ResolvedAt = resolvedAt
-		out = append(out, d)
 	}
 	return out, rows.Err()
 }
@@ -2063,6 +2107,9 @@ func (s *Store) SaveChainReport(ctx context.Context, sac string, r coverage.Repo
 	}
 	added := tag.RowsAffected() > 0
 	if added {
+		if err := refreshDiversity(ctx, s.pool, sac); err != nil {
+			return false, err
+		}
 		if err := s.RefreshLatestCoverage(ctx); err != nil {
 			return false, err
 		}

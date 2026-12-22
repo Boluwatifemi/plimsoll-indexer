@@ -15,13 +15,14 @@ import (
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/config"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/netclient"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/worker"
 )
 
 // replayer is the storage surface the raw-event replay needs.
 type replayer interface {
-	ReplayRawEvents(ctx context.Context, batchSize int) (store.ReplayStats, error)
+	ReplayRawEvents(ctx context.Context, batchSize int, filter soroban.EventFilter) (store.ReplayStats, error)
 	Close()
 }
 
@@ -75,6 +76,11 @@ func runReplayCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "replay: -batch must be positive")
 		return 2
 	}
+	filter, err := config.LoadEventFilter()
+	if err != nil {
+		fmt.Fprintln(stderr, "replay:", err)
+		return 2
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -86,12 +92,12 @@ func runReplayCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	defer db.Close()
 
-	stats, err := db.ReplayRawEvents(ctx, *batch)
+	stats, err := db.ReplayRawEvents(ctx, *batch, filter)
 	if err != nil {
 		fmt.Fprintf(stderr, "replay: %v (%d raw events applied before the error)\n", err, stats.Events)
 		return 1
 	}
-	fmt.Fprintf(stdout, "replayed %d raw events: %d decoded into typed rows, %d not tracked by this decoder\n",
+	fmt.Fprintf(stdout, "replayed %d raw events: %d decoded into typed rows, %d not tracked by this decoder or left out by INGEST_EVENT_TYPES\n",
 		stats.Events, stats.Decoded, stats.Events-stats.Decoded)
 	return 0
 }
@@ -146,6 +152,7 @@ func runRangeReplay(from, to uint64, dryRun bool, databaseURL string, stdout, st
 	replayer := &worker.Replayer{
 		RPC:         rpc,
 		ContractIDs: []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
+		Events:      cfg.EventFilter,
 		Log:         log,
 	}
 	if db != nil {

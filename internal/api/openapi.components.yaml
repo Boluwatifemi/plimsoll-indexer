@@ -45,6 +45,14 @@ parameters:
       minimum: 1
       maximum: 1000
       default: 100
+  ReporterAddress:
+    name: address
+    in: path
+    required: true
+    description: Stellar account (G...) or contract (C...) address of a reporter
+    schema:
+      type: string
+      pattern: '^[GC][A-Z2-7]{55}$'
   BreakdownHash:
     name: hash
     in: path
@@ -133,6 +141,96 @@ schemas:
       - horizon_url
       - coverage_ledger_id
       - reporter_registry_id
+  StakeLock:
+    type: object
+    properties:
+      address:
+        type: string
+      locked:
+        type: boolean
+      unlock_ledger:
+        type: [integer, "null"]
+        description: First ledger at which no current dispute holds the stake; null when it is not locked
+      as_of_ledger:
+        type: integer
+        description: Ledger up to which dispute events are indexed
+      disputes:
+        type: array
+        description: The disputes holding the stake, longest hold first
+        items:
+          type: object
+          properties:
+            sac:
+              type: string
+            report_as_of:
+              type: string
+              format: date-time
+            disputer:
+              type: string
+            hold_until_ledger:
+              type: integer
+            opened_ledger:
+              type: integer
+            opened_at:
+              type: string
+              format: date-time
+            tx_hash:
+              type: string
+          required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
+    required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+  ReporterAnchor:
+    type: [object, "null"]
+    description: >
+      Whether the reporter's account and a domain name each other: the
+      account's on-chain home_domain points at the domain, and ACCOUNTS in the
+      domain's stellar.toml (SEP-1) lists the account. null until it is checked.
+    properties:
+      status:
+        type: string
+        enum: [verified, not_listed, no_home_domain, error]
+        description: >
+          verified when both directions hold; not_listed when the domain's
+          stellar.toml does not list the account; no_home_domain when the
+          account names no domain; error when the stellar.toml could not be read
+      home_domain:
+        type: string
+        description: Domain the account names, empty when there is none or it is not a valid host name
+      checked_at:
+        type: string
+        format: date-time
+      verified_at:
+        type: [string, "null"]
+        format: date-time
+        description: Last successful verification of this home_domain, kept when a later check fails
+    required: [status, home_domain, checked_at, verified_at]
+  ReserveProof:
+    type: object
+    properties:
+      sac:
+        type: string
+      proof_hash:
+        type: string
+        description: Merkle root of the reserve evidence, 32 bytes in hex
+      tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      reporter:
+        type: string
+      as_of:
+        type: string
+        format: date-time
+      doc_hash:
+        type: string
+      doc_uri:
+        type: string
+      posted_ledger:
+        type: integer
+      posted_at:
+        type: string
+        format: date-time
+      tx_hash:
+        type: string
+    required: [sac, proof_hash, tier, reporter, as_of, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash]
   Supply:
     type: object
     properties:
@@ -419,6 +517,224 @@ schemas:
         type: string
         format: date-time
     required: [type, actor, ledger, timestamp]
+  TierBreakdown:
+    type: object
+    properties:
+      sac:
+        type: string
+      min_tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      selected_tier:
+        type: [string, "null"]
+        enum: [transcribed, issuer_signed, auditor_signed, null]
+        description: Tier coverage is computed from at min_tier; null when no tier qualifies.
+      report_count:
+        type: integer
+        example: 12
+      tiers:
+        type: array
+        description: All three tiers, strongest first.
+        items:
+          $ref: '#/components/schemas/TierSummary'
+      reporters:
+        type: array
+        items:
+          $ref: '#/components/schemas/ReporterTiers'
+      diversity:
+        oneOf:
+          - $ref: '#/components/schemas/Diversity'
+          - type: "null"
+    required: [sac, min_tier, selected_tier, report_count, tiers, reporters, diversity]
+  TierSummary:
+    type: object
+    properties:
+      tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      report_count:
+        type: integer
+      reporters:
+        type: integer
+        description: Distinct reporters with a report at this tier.
+      selected:
+        type: boolean
+        description: Whether coverage is computed from this tier.
+      latest:
+        oneOf:
+          - $ref: '#/components/schemas/Report'
+          - type: "null"
+    required: [tier, report_count, reporters, selected, latest]
+  ReporterTiers:
+    type: object
+    properties:
+      reporter:
+        type: string
+        example: "GAUD..."
+      name:
+        type: [string, "null"]
+      registered:
+        type: [boolean, "null"]
+        description: false when the registry revoked the reporter, null when no registration is indexed.
+      report_count:
+        type: integer
+      report_share_bps:
+        type: integer
+        description: The reporter's share of the asset's reports, in basis points, floored.
+      selected:
+        type: boolean
+        description: Whether coverage is computed from one of this reporter's reports.
+      tiers:
+        type: array
+        description: Strongest tier first.
+        items:
+          $ref: '#/components/schemas/TierContribution'
+    required: [reporter, name, registered, report_count, report_share_bps, selected, tiers]
+  TierContribution:
+    type: object
+    properties:
+      tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      report_count:
+        type: integer
+      latest_amount:
+        type: string
+        example: "1020000000"
+      latest_as_of:
+        type: string
+        format: date-time
+      tier_latest:
+        type: boolean
+        description: Whether this reporter's latest report is the tier's latest.
+      selected:
+        type: boolean
+        description: Whether it is the report coverage is computed from.
+      coverage_bps:
+        type: [integer, "null"]
+        description: The latest report's reserves against the latest supply; null without a supply snapshot.
+    required: [tier, report_count, latest_amount, latest_as_of, tier_latest, selected, coverage_bps]
+  Diversity:
+    type: object
+    description: >
+      How concentrated the asset's reserve evidence is, recomputed in the same
+      transaction as every new report. Shares are of the asset's reports by
+      count; hhi_bps is the Herfindahl-Hirschman index in basis points (10000
+      for a single reporter, 10000/n for n equal reporters).
+    properties:
+      reporters:
+        type: integer
+      tiers:
+        type: integer
+      report_count:
+        type: integer
+      hhi_bps:
+        type: integer
+        example: 5000
+      top_reporter:
+        type: string
+      top_reporter_bps:
+        type: integer
+      last_event_id:
+        type: string
+        description: The newest report the figures include.
+      computed_ledger:
+        type: integer
+      computed_at:
+        type: string
+        format: date-time
+    required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+  TimeLockedActions:
+    type: object
+    properties:
+      status:
+        type: string
+        enum: [pending, executed, cancelled, superseded, all]
+      latest_ledger:
+        type: integer
+        description: The latest ledger the indexer has scanned.
+      actions:
+        type: array
+        items:
+          $ref: '#/components/schemas/TimeLockedAction'
+    required: [status, latest_ledger, actions]
+  TimeLockedAction:
+    type: object
+    properties:
+      contract:
+        type: string
+      contract_name:
+        type: [string, "null"]
+        enum: [coverage_ledger, reporter_registry, null]
+      action:
+        type: string
+        enum: [upgrade]
+      wasm_hash:
+        type: string
+        description: Hex sha256 of the proposed wasm.
+      status:
+        type: string
+        enum: [pending, executed, cancelled, superseded]
+      executable_at_ledger:
+        type: integer
+      ready:
+        type: [boolean, "null"]
+        description: Whether latest_ledger has reached executable_at_ledger; null unless pending.
+      ledgers_remaining:
+        type: [integer, "null"]
+        description: Ledgers until it can run; null unless pending.
+      proposed_ledger:
+        type: integer
+      proposed_at:
+        type: string
+        format: date-time
+      proposed_tx_hash:
+        type: string
+      resolved_ledger:
+        type: [integer, "null"]
+      resolved_at:
+        type: [string, "null"]
+        format: date-time
+      resolved_tx_hash:
+        type: [string, "null"]
+    required: [contract, contract_name, action, wasm_hash, status, executable_at_ledger, ready, ledgers_remaining, proposed_ledger, proposed_at, proposed_tx_hash, resolved_ledger, resolved_at, resolved_tx_hash]
+  ContractVersions:
+    type: object
+    properties:
+      contract:
+        type: string
+      contract_name:
+        type: [string, "null"]
+        enum: [coverage_ledger, reporter_registry, null]
+      current:
+        oneOf:
+          - $ref: '#/components/schemas/CodeEpoch'
+          - type: "null"
+      epochs:
+        type: array
+        items:
+          $ref: '#/components/schemas/CodeEpoch'
+    required: [contract, contract_name, current, epochs]
+  CodeEpoch:
+    type: object
+    properties:
+      starts_after:
+        type: string
+        description: Event id the epoch starts after.
+      wasm_hash:
+        type: string
+      version:
+        type: [integer, "null"]
+      source:
+        type: string
+        enum: [event, chain]
+        description: event for an upgrade_executed event, chain for a read of the live instance.
+      ledger:
+        type: integer
+      observed_at:
+        type: string
+        format: date-time
+    required: [starts_after, wasm_hash, version, source, ledger, observed_at]
   CredibilityWeights:
     type: object
     properties:
@@ -467,6 +783,21 @@ schemas:
           total_stake is zero.
         example: 7500
     required: [reporter, name, tier, report_count, last_report_as_of, stake, weight_bps]
+  ConnectionPool:
+    type: object
+    description: The indexer's Postgres connection pool, as it was before the check.
+    properties:
+      max_connections:
+        type: integer
+        description: Size limit of the pool.
+      open_connections:
+        type: integer
+        description: Connections that exist, in use, idle or being opened.
+      in_use_connections:
+        type: integer
+      idle_connections:
+        type: integer
+    required: [max_connections, open_connections, in_use_connections, idle_connections]
   Dispute:
     type: object
     properties:
@@ -636,6 +967,8 @@ schemas:
   Reporter:
     type: object
     properties:
+      anchor:
+        $ref: '#/components/schemas/ReporterAnchor'
       role:
         type: string
         enum:
@@ -673,6 +1006,12 @@ schemas:
         type: boolean
         description: False once the registry has revoked the reporter.
         example: true
+      suspended_until:
+        type:
+        - string
+        - 'null'
+        format: date-time
+        description: Local administrative suspension expiry; does not change on-chain state or coverage.
       tier:
         type:
         - string
@@ -717,6 +1056,7 @@ schemas:
     - contact_hash
     - updated_at
     - active
+    - suspended_until
     - tier
     - asset_count
     - report_count

@@ -7,18 +7,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
 
 type fakeReplayer struct {
 	batch  int
+	filter soroban.EventFilter
 	stats  store.ReplayStats
 	err    error
 	closed bool
 }
 
-func (f *fakeReplayer) ReplayRawEvents(_ context.Context, batchSize int) (store.ReplayStats, error) {
-	f.batch = batchSize
+func (f *fakeReplayer) ReplayRawEvents(_ context.Context, batchSize int, filter soroban.EventFilter) (store.ReplayStats, error) {
+	f.batch, f.filter = batchSize, filter
 	return f.stats, f.err
 }
 
@@ -92,5 +94,23 @@ func TestReplayCommandFailures(t *testing.T) {
 	}
 	if !f.closed {
 		t.Fatal("store left open after a failed replay")
+	}
+}
+
+func TestReplayCommandUsesTheEventFilter(t *testing.T) {
+	f := &fakeReplayer{}
+	withReplayer(t, f, nil)
+	t.Setenv("DATABASE_URL", "postgres://env/db")
+	t.Setenv("INGEST_EVENT_TYPES", "asset_listed")
+	var out, errOut bytes.Buffer
+	if code := runReplayCommand(nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if f.filter.All() || f.filter.Allows("supply_posted") {
+		t.Fatalf("filter = %v", f.filter.Names())
+	}
+	t.Setenv("INGEST_EVENT_TYPES", "nonsense")
+	if code := runReplayCommand(nil, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "INGEST_EVENT_TYPES") {
+		t.Fatalf("exit %d: %s", code, errOut.String())
 	}
 }

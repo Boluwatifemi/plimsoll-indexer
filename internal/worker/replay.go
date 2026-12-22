@@ -32,7 +32,9 @@ type Replayer struct {
 	RPC         eventSource
 	Store       replayStore
 	ContractIDs []string
-	Log         *slog.Logger
+	// Events selects the event types to apply.
+	Events soroban.EventFilter
+	Log    *slog.Logger
 }
 
 // Run re-ingests [from, to] once and returns what it processed. In a dry run it
@@ -96,7 +98,7 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 				pastEnd = true
 				continue
 			}
-			ev, err := soroban.Decode(e)
+			ev, err := r.Events.Decode(e)
 			if err != nil {
 				return total, err
 			}
