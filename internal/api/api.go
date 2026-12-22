@@ -30,7 +30,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
@@ -81,7 +80,7 @@ type Reader interface {
 	Stats(ctx context.Context, dayStart time.Time) (store.Stats, error)
 	GetVault(ctx context.Context, sac string) (coverage.Vault, error)
 	LatestIssuerToml(ctx context.Context, issuer string) (coverage.IssuerTomlSnapshot, error)
-	ReporterReports(ctx context.Context, address string) (pgx.Rows, error)
+	ReporterReports(ctx context.Context, address string) ([]store.ReporterReportRow, error)
 }
 
 // CoverageWebhookStore is what the API needs to manage coverage threshold
@@ -1572,38 +1571,23 @@ func (s *Server) reporterContributions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get all reserve reports for this reporter using the store
-	rows, err := s.Store.ReporterReports(r.Context(), address)
+	reports, err := s.Store.ReporterReports(r.Context(), address)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	defer rows.Close()
 
-	type contribution struct {
-		SAC      string
-		Tier     uint32
-		Amount   string
-		AsOf     time.Time
-		Reporter string
-		DocURI   string
-	}
+	type contribution = store.ReporterReportRow
 
-	// Collect unique SACs
+	// Collect unique SACs, keeping the newest report per asset.
 	sacSet := make(map[string]bool)
-	var contributions []contribution
-	for rows.Next() {
-		var c contribution
-		if err := rows.Scan(&c.SAC, &c.Tier, &c.Amount, &c.AsOf,
-			&c.Reporter, &c.DocURI); err != nil {
-			s.fail(w, err)
-			return
-		}
+	contributions := make([]contribution, 0, len(reports))
+	for _, c := range reports {
 		if !sacSet[c.SAC] {
 			sacSet[c.SAC] = true
 			contributions = append(contributions, c)
 		}
 	}
-	rows.Close()
 
 	if len(contributions) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{

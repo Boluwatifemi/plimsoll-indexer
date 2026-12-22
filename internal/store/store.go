@@ -1275,14 +1275,46 @@ func (s *Store) IsReporterSuspended(ctx context.Context, address string) (bool, 
 	return suspendedAt != nil, nil
 }
 
+// ReporterReportRow is one reserve report posted by a reporter, as the
+// /v1/reporters/{address}/contributions endpoint needs it.
+type ReporterReportRow struct {
+	SAC      string
+	Tier     uint32
+	Amount   string
+	AsOf     time.Time
+	Reporter string
+	DocURI   string
+}
+
 // ReporterReports returns the reserve reports for a given reporter, ordered by
 // as_of date descending. This is used by the /v1/reporters/{address}/contributions
 // endpoint to list per-asset coverage shares.
-func (s *Store) ReporterReports(ctx context.Context, address string) (pgx.Rows, error) {
-	return s.pool.Query(ctx, `
-		SELECT sac, tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri
+func (s *Store) ReporterReports(ctx context.Context, address string) ([]ReporterReportRow, error) {
+	defer measureQuery("reporter_reports")()
+	rows, err := s.pool.Query(ctx, `
+		SELECT sac, tier, amount::text, as_of, reporter, doc_uri
 		FROM reserve_reports WHERE reporter = $1
 		ORDER BY as_of DESC`, address)
+	if err != nil {
+		return nil, fmt.Errorf("query reporter reports: %w", err)
+	}
+	defer rows.Close()
+	var out []ReporterReportRow
+	for rows.Next() {
+		var r ReporterReportRow
+		var docURI *string
+		if err := rows.Scan(&r.SAC, &r.Tier, &r.Amount, &r.AsOf, &r.Reporter, &docURI); err != nil {
+			return nil, fmt.Errorf("scan reporter report: %w", err)
+		}
+		if docURI != nil {
+			r.DocURI = *docURI
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reporter reports: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestReport, error) {

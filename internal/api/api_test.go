@@ -51,24 +51,26 @@ func contractAddress(t *testing.T, tag byte) string {
 func unlistedSAC(t *testing.T) string { return contractAddress(t, 0x01) }
 
 type fake struct {
-	assets        []coverage.Asset
-	supply        map[string]*coverage.Supply
-	reports       map[string]map[uint32]coverage.Report
-	supplySeries  map[string][]coverage.Supply
-	reportSeries  map[string][]coverage.Report
-	bodies        map[string][]byte
-	progress      map[string]store.Progress
-	attestation   map[string]store.Attestation
-	disputes      map[string][]coverage.Dispute
-	vaults        map[string]coverage.Vault
-	tomlSnapshots map[string]coverage.IssuerTomlSnapshot
-	audit         []store.AuditEvent
-	stakes        map[string][]coverage.ReporterStake
-	tierReports   map[string][]coverage.ReporterTierReports
-	diversity     map[string]*coverage.Diversity
-	timeLocked    []store.TimeLockedAction
-	codeEpochs    map[string][]store.CodeEpoch
-	stats         store.Stats
+	assets             []coverage.Asset
+	supply             map[string]*coverage.Supply
+	reports            map[string]map[uint32]coverage.Report
+	supplySeries       map[string][]coverage.Supply
+	reportSeries       map[string][]coverage.Report
+	bodies             map[string][]byte
+	progress           map[string]store.Progress
+	attestation        map[string]store.Attestation
+	disputes           map[string][]coverage.Dispute
+	vaults             map[string]coverage.Vault
+	tomlSnapshots      map[string]coverage.IssuerTomlSnapshot
+	audit              []store.AuditEvent
+	stakes             map[string][]coverage.ReporterStake
+	tierReports        map[string][]coverage.ReporterTierReports
+	diversity          map[string]*coverage.Diversity
+	timeLocked         []store.TimeLockedAction
+	codeEpochs         map[string][]store.CodeEpoch
+	reporterReports    map[string][]store.ReporterReportRow
+	reporterReportsErr error
+	stats              store.Stats
 	// reporterList replaces the default reporter when set.
 	reporterList []coverage.Reporter
 	// stored is what EventsSince replays, as if it had been ingested.
@@ -393,6 +395,10 @@ func (f *fake) LatestIssuerToml(_ context.Context, issuer string) (coverage.Issu
 		return snap, nil
 	}
 	return coverage.IssuerTomlSnapshot{}, store.ErrNotFound
+}
+
+func (f *fake) ReporterReports(_ context.Context, address string) ([]store.ReporterReportRow, error) {
+	return f.reporterReports[address], f.reporterReportsErr
 }
 
 type webhookManagerFake struct {
