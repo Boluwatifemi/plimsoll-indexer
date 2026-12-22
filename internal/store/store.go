@@ -419,6 +419,25 @@ func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]
 	return out, rows.Err()
 }
 
+// SuspendReporter records an indexer-local suspension until until. It does not
+// change the reporter's on-chain registration or the contract's coverage.
+func (s *Store) SuspendReporter(ctx context.Context, address string, until time.Time) error {
+	tag, err := s.pool.Exec(ctx, `
+		INSERT INTO reporter_suspensions (address, suspended_until)
+		SELECT address, $2 FROM reporters
+		WHERE address = $1 AND active = true
+		ON CONFLICT (address) DO UPDATE
+		SET suspended_until = EXCLUDED.suspended_until, updated_at = now()`,
+		address, until.UTC())
+	if err != nil {
+		return fmt.Errorf("suspend reporter: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) applyDecoded(ctx context.Context, events []any) error {
 	if len(events) == 0 {
 		return nil
@@ -1443,8 +1462,11 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.address, r.role, r.name, COALESCE(r.display_name, r.name), r.website_uri, r.contact_hash,
 		       r.active, r.updated_at, r.deleted_at, r.reputation_score, r.expires_at,
+		       rs.suspended_until,
 		       COALESCE(agg.tier, 0), COALESCE(agg.asset_count, 0), COALESCE(agg.report_count, 0)
 		FROM reporters r
+		LEFT JOIN reporter_suspensions rs
+		  ON rs.address = r.address AND rs.suspended_until > now()
 		LEFT JOIN (
 		    SELECT reporter, MAX(tier) AS tier,
 		           COUNT(DISTINCT sac) AS asset_count,
@@ -1465,6 +1487,7 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 		var assetCount, reportCount int64
 		if err := rows.Scan(&r.Address, &role, &r.Name, &r.DisplayName, &r.WebsiteURI, &r.ContactHash,
 			&r.Active, &r.UpdatedAt, &r.DeletedAt, &r.ReputationScore, &r.ExpiresAt,
+			&r.SuspendedUntil,
 			&tier, &assetCount, &reportCount); err != nil {
 			return nil, fmt.Errorf("scan reporter: %w", err)
 		}

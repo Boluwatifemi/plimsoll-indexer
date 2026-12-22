@@ -1532,6 +1532,76 @@ responses:
     $ref: '#/components/responses/InvalidRequest'`,
 		},
 		{
+			Method:  "POST",
+			Pattern: "/v1/admin/reporter/{address}/suspend",
+			Handle:  (*Server).suspendReporter,
+			Doc: `
+summary: Temporarily suspend a reporter in the indexer API
+description: >
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. The suspension is
+  local administrative metadata and does not revoke the reporter on chain or
+  change contract-derived coverage. It expires automatically at suspended_until.
+operationId: suspendReporter
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: address
+    in: path
+    required: true
+    schema:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          suspended_until:
+            type: string
+            format: date-time
+            description: Future RFC3339 timestamp when the local suspension expires.
+        required: [suspended_until]
+responses:
+  '200':
+    description: Reporter suspension recorded
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            address:
+              type: string
+            status:
+              type: string
+              enum: [suspended]
+            suspended_until:
+              type: string
+              format: date-time
+          required: [address, status, suspended_until]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: No active reporter at this address
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Reporter suspension is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
 			Method:  "GET",
 			Pattern: "/v1/contracts/{contract}/versions",
 			Handle:  (*Server).contractVersions,

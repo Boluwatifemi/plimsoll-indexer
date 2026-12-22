@@ -48,7 +48,9 @@ A page that carries no events skips the rebuild.
   puts more events in each page, so the view is rebuilt less often.
 - **`INGEST_WORKERS` (2)** is how many contracts are read at once. The indexer
   follows two, the coverage ledger and the reporter registry, so values above 2
-  change nothing.
+  change nothing. Replicas sharing a database coordinate each cursor with a
+  Postgres advisory lock, allowing separate contract streams to progress on
+  different replicas without double-processing one cursor.
 - **`REPORTER_INTERVAL` (5s)** polls the registry separately. Raise it if RPC
   rate limits are the bottleneck and reporter changes can wait.
 - **`STELLAR_RPC_URL`** should be a dedicated endpoint near the indexer. Add

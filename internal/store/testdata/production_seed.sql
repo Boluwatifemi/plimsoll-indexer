@@ -30,6 +30,7 @@ INSERT INTO time_locked_actions (proposed_event_id, contract, action, wasm_hash,
 INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at) VALUES
     ('GREPORTER', 1, 'Issuer', true, 100, '2026-10-01T00:00:00Z'),
     ('GAUDITOR', 3, 'Auditor', false, 105, '2026-10-01T00:00:30Z');
+INSERT INTO reporter_suspensions (address, suspended_until) VALUES ('GREPORTER', '2026-10-03T00:00:00Z');
 INSERT INTO reporter_stakes (address, stake, updated_ledger, updated_at, source) VALUES ('GAUDITOR', 5000000000, 105, '2026-10-01T00:00:30Z', 'event');
 INSERT INTO reporter_anchors (address, status, checked_at) VALUES ('GREPORTER', 'not_listed', '2026-10-02T00:00:00Z');
 
