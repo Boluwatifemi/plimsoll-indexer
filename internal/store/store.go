@@ -1295,25 +1295,6 @@ func (s *Store) AtRiskAssets(ctx context.Context, minBps uint32) ([]coverage.Ass
 		return nil, fmt.Errorf("iterate at-risk assets: %w", err)
 	}
 	return out, nil
-} // LatestReporterReports returns the newest report by as_of date for each
-// active reporter that has submitted at least one report.
-// IsReporterSuspended reports whether a reporter is currently suspended.
-// A suspended reporter has their row still in the registry (so reports they
-// posted still resolve to an address) but they cannot post new reports until
-// they re-register.
-func (s *Store) IsReporterSuspended(ctx context.Context, address string) (bool, error) {
-	defer measureQuery("is_reporter_suspended")()
-	var suspendedAt *time.Time
-	err := s.pool.QueryRow(ctx,
-		`SELECT suspended_at FROM reporters WHERE address = $1`, address,
-	).Scan(&suspendedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, ErrNotFound
-	}
-	if err != nil {
-		return false, fmt.Errorf("query reporter suspension: %w", err)
-	}
-	return suspendedAt != nil, nil
 }
 
 // ReporterReportRow is one reserve report posted by a reporter, as the
@@ -1358,6 +1339,8 @@ func (s *Store) ReporterReports(ctx context.Context, address string) ([]Reporter
 	return out, nil
 }
 
+// LatestReporterReports returns the newest report by as_of date for each
+// active reporter that has submitted at least one report.
 func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestReport, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (rr.reporter) rr.reporter, rr.as_of
