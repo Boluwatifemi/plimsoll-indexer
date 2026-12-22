@@ -25,7 +25,7 @@ func handleGetStats(s *store.Store) http.HandlerFunc {
 			var err error
 			st, err := s.GetStats(ctx)
 			if err != nil {
-				writeError(w, r, http.StatusInternalServerError, "internal error", err)
+				writeError(w, http.StatusInternalServerError, codeInternal, "internal error")
 				return
 			}
 			stats.TotalAssets = st.TotalAssets
