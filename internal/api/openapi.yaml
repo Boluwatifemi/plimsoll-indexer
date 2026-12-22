@@ -944,6 +944,30 @@ paths:
           $ref: '#/components/responses/InvalidRequest'
         '404':
           $ref: '#/components/responses/AssetNotFound'
+  /v1/assets/{sac}/bond:
+    get:
+      summary: Get known reporter bonds behind an asset's reserve reports
+      description: >
+        Lists indexed reporter stakes for reporters who have posted on this asset at
+        min_tier or stronger. Bond values are in stroops. total_known_bond_stroops
+        excludes reporters whose stake is unknown; their count is reported separately.
+        This is tracked stake, not a per-asset minimum requirement: the reporter
+        registry's minimum stake setting is global.
+      operationId: getAssetBond
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+        - $ref: '#/components/parameters/MinTier'
+      responses:
+        '200':
+          description: Known reporter bonds associated with the asset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssetBond'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/vault:
     get:
       summary: Get indexed vault metadata for an asset
@@ -1995,6 +2019,41 @@ components:
                 type: string
             required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
       required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+    AssetBond:
+      type: object
+      properties:
+        sac:
+          type: string
+        min_tier:
+          type: string
+          enum: [transcribed, issuer_signed, auditor_signed]
+        total_known_bond_stroops:
+          type: string
+          description: Sum of known reporter stakes, represented as an integer string.
+        unknown_bond_reporters:
+          type: integer
+          description: Reporters whose tracked stake is not known to the indexer.
+        reporters:
+          type: array
+          items:
+            type: object
+            properties:
+              reporter:
+                type: string
+              name:
+                type: [string, "null"]
+              bond_stroops:
+                type: [string, "null"]
+              tier:
+                type: string
+                enum: [transcribed, issuer_signed, auditor_signed]
+              report_count:
+                type: integer
+              last_report_as_of:
+                type: string
+                format: date-time
+            required: [reporter, name, bond_stroops, tier, report_count, last_report_as_of]
+      required: [sac, min_tier, total_known_bond_stroops, unknown_bond_reporters, reporters]
     ReporterAnchor:
       type: [object, "null"]
       description: >
