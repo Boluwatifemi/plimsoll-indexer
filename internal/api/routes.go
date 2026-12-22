@@ -71,6 +71,50 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/healthz/db",
+			Handle:  (*Server).connectionHealth,
+			Doc: `
+summary: Database connection health
+description: >
+  Runs a query on a pooled Postgres connection and reports how long it took,
+  with the state of the pool. Independent of ingest progress, which /healthz
+  covers. The check gives up after 2 seconds.
+operationId: databaseHealthCheck
+responses:
+  '200':
+    description: Postgres answered
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+            latency_ms:
+              type: number
+              description: Duration of the check, including any wait for a free connection.
+              example: 0.412
+            pool:
+              $ref: '#/components/schemas/ConnectionPool'
+          required: [status, latency_ms, pool]
+  '503':
+    description: >
+      Postgres is unreachable or did not answer in time. details carries the
+      same latency_ms and pool.
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '501':
+    description: The configured store cannot check its connection
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/metrics",
 			Handle:  (*Server).metrics,
 			Doc: `
@@ -322,6 +366,61 @@ responses:
             - assets
   '400':
     description: Invalid query parameter
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/assets/batch",
+			Handle:  (*Server).batchAssets,
+			Doc: `
+summary: Get several assets in one request
+description: >
+  Returns the same document as GET /v1/assets/{sac} for each listed address, in
+  request order. Addresses that are not listed are returned in not_listed
+  instead of failing the request, and repeated addresses are answered once.
+operationId: batchGetAssets
+parameters:
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items:
+          type: string
+          pattern: '^C[A-Z2-7]{55}$'
+responses:
+  '200':
+    description: The listed assets, and the addresses that are not listed
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            assets:
+              type: array
+              items:
+                $ref: '#/components/schemas/Asset'
+            not_listed:
+              type: array
+              items:
+                type: string
+          required: [assets, not_listed]
+  '400':
+    description: Invalid min_tier, or an empty, oversized or invalid request body
     content:
       application/json:
         schema:
@@ -736,6 +835,91 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'
   '404':
     description: Asset is not listed, or no live report exists to measure coverage
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/disputes",
+			Handle:  (*Server).disputes,
+			Doc: `
+summary: List disputes across all assets
+description: >
+  Returns disputes opened against any asset's reserve reports, newest first.
+  Filters combine: a dispute is returned when it matches all of them. A filter
+  that matches nothing returns an empty list.
+operationId: listDisputes
+parameters:
+  - name: status
+    in: query
+    required: false
+    description: Restrict to open or resolved disputes; omit for both
+    schema:
+      type: string
+      enum: [open, resolved]
+  - name: sac
+    in: query
+    required: false
+    description: Restrict to one asset, by its Stellar Asset Contract address
+    schema:
+      type: string
+  - name: reporter
+    in: query
+    required: false
+    description: Restrict to disputes of reports signed by this address
+    schema:
+      type: string
+  - name: disputer
+    in: query
+    required: false
+    description: Restrict to disputes opened by this watcher
+    schema:
+      type: string
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of disputes to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of disputes to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Matching disputes
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            disputes:
+              type: array
+              items:
+                allOf:
+                  - type: object
+                    properties:
+                      sac:
+                        type: string
+                        description: Stellar Asset Contract address of the disputed asset.
+                    required: [sac]
+                  - $ref: '#/components/schemas/Dispute'
+            next_offset:
+              type: integer
+              description: Present when another page exists; pass it as offset.
+          required:
+            - disputes
+  '400':
+    description: Invalid status, sac, reporter, disputer, limit or offset
     content:
       application/json:
         schema:
@@ -1441,6 +1625,76 @@ responses:
           $ref: '#/components/schemas/TimeLockedActions'
   '400':
     $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/reporter/{address}/suspend",
+			Handle:  (*Server).suspendReporter,
+			Doc: `
+summary: Temporarily suspend a reporter in the indexer API
+description: >
+  Requires Authorization: Bearer <WEBHOOK_ADMIN_TOKEN>. The suspension is
+  local administrative metadata and does not revoke the reporter on chain or
+  change contract-derived coverage. It expires automatically at suspended_until.
+operationId: suspendReporter
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: address
+    in: path
+    required: true
+    schema:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+requestBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          suspended_until:
+            type: string
+            format: date-time
+            description: Future RFC3339 timestamp when the local suspension expires.
+        required: [suspended_until]
+responses:
+  '200':
+    description: Reporter suspension recorded
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            address:
+              type: string
+            status:
+              type: string
+              enum: [suspended]
+            suspended_until:
+              type: string
+              format: date-time
+          required: [address, status, suspended_until]
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    description: Missing or invalid admin token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '404':
+    description: No active reporter at this address
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    description: Reporter suspension is not configured
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
 			Method:  "GET",

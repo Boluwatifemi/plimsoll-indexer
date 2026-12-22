@@ -276,6 +276,7 @@ func TestReportersSoftDeleteKeepsTheRow(t *testing.T) {
 	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 10, nil, []any{set}); err != nil {
 		t.Fatal(err)
 	}
+
 	live, err := s.Reporters(ctx, false)
 	if err != nil {
 		t.Fatal(err)
@@ -316,5 +317,46 @@ func TestReportersSoftDeleteKeepsTheRow(t *testing.T) {
 	}
 	if len(live) != 1 || live[0].DeletedAt != nil || live[0].Role != coverage.RoleSupplyPoster {
 		t.Fatalf("live reporters after re-registration = %+v, want GREP live again as a supply poster", live)
+	}
+}
+
+func TestSuspendReporterExpiresWithoutChangingRegistryStatus(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	address := "GREPORTERSUSPENSION"
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "suspension-set", 10, nil, []any{
+		soroban.ReporterSet{
+			Meta:     eventMeta("suspension-set", 10, time.Now().UTC()),
+			Reporter: address, Role: coverage.RoleAuditor, Name: "Reporter",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	until := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	if err := s.SuspendReporter(ctx, address, until); err != nil {
+		t.Fatalf("suspend active reporter: %v", err)
+	}
+	reporters, err := s.Reporters(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reporters) != 1 || !reporters[0].Active || reporters[0].SuspendedUntil == nil ||
+		!reporters[0].SuspendedUntil.Equal(until) {
+		t.Fatalf("reporter suspension = %+v", reporters)
+	}
+
+	if err := s.SuspendReporter(ctx, "GUNKNOWN", until); err != ErrNotFound {
+		t.Fatalf("suspend unknown reporter error = %v, want ErrNotFound", err)
+	}
+	if err := s.SuspendReporter(ctx, address, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatalf("store expired suspension: %v", err)
+	}
+	reporters, err = s.Reporters(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reporters) != 1 || !reporters[0].Active || reporters[0].SuspendedUntil != nil {
+		t.Fatalf("expired local suspension = %+v, want active unsuspended reporter", reporters)
 	}
 }

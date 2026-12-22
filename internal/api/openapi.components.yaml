@@ -774,6 +774,21 @@ schemas:
           total_stake is zero.
         example: 7500
     required: [reporter, name, tier, report_count, last_report_as_of, stake, weight_bps]
+  ConnectionPool:
+    type: object
+    description: The indexer's Postgres connection pool, as it was before the check.
+    properties:
+      max_connections:
+        type: integer
+        description: Size limit of the pool.
+      open_connections:
+        type: integer
+        description: Connections that exist, in use, idle or being opened.
+      in_use_connections:
+        type: integer
+      idle_connections:
+        type: integer
+    required: [max_connections, open_connections, in_use_connections, idle_connections]
   Dispute:
     type: object
     properties:
@@ -982,6 +997,12 @@ schemas:
         type: boolean
         description: False once the registry has revoked the reporter.
         example: true
+      suspended_until:
+        type:
+        - string
+        - 'null'
+        format: date-time
+        description: Local administrative suspension expiry; does not change on-chain state or coverage.
       tier:
         type:
         - string
@@ -1026,6 +1047,7 @@ schemas:
     - contact_hash
     - updated_at
     - active
+    - suspended_until
     - tier
     - asset_count
     - report_count

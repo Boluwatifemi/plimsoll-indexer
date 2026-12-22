@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"testing"
 	"time"
+
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 // BenchmarkLatestReportsViewAndTable measures the read GET /v1/assets performs for every
@@ -83,4 +86,38 @@ func seedLatestReportsBenchmark(b *testing.B, s *Store, assets, reportsPerAsset 
 		b.Fatal(err)
 	}
 	return sacs
+}
+
+// BenchmarkApplyFullPage measures storing one full getEvents page (200 reserve
+// reports) on databases of different sizes. Each page rebuilds latest_coverage,
+// so the cost grows with the history kept; docs/performance.md quotes it. Run
+// it with `go test ./internal/store -run '^$' -bench ApplyFullPage`.
+func BenchmarkApplyFullPage(b *testing.B) {
+	const page = 200
+	for _, size := range []struct{ assets, reportsPerAsset int }{{50, 100}, {250, 400}, {250, 2000}} {
+		b.Run(fmt.Sprintf("reports=%d", size.assets*size.reportsPerAsset), func(b *testing.B) {
+			s, _ := openStore(b)
+			sacs := seedLatestReportsBenchmark(b, s, size.assets, size.reportsPerAsset)
+			ctx := context.Background()
+			closed := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			seq := 0
+			b.ResetTimer()
+			for range b.N {
+				raw := make([]soroban.RawEvent, 0, page)
+				events := make([]any, 0, page)
+				for range page {
+					seq++
+					meta := soroban.Meta{ID: fmt.Sprintf("bench-%09d", seq), Ledger: uint32(1_000_000 + seq), ClosedAt: closed, TxHash: "tx"}
+					raw = append(raw, soroban.RawEvent{ID: meta.ID, Contract: "CLEDGER", Ledger: meta.Ledger, ClosedAt: closed, TxHash: "tx", TopicXDR: []string{"AAAA"}, ValueXDR: "AAAA"})
+					events = append(events, soroban.ReservePosted{
+						Meta: meta, SAC: sacs[seq%len(sacs)], Tier: 1, Amount: big.NewInt(int64(seq)),
+						AsOf: closed.Add(time.Duration(seq) * time.Second), Reporter: "GREPORTER", DocHash: "h", DocURI: "https://issuer.example/r",
+					})
+				}
+				if err := s.ApplyEvents(ctx, "bench", fmt.Sprint(seq), uint32(1_000_000+seq), raw, events); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

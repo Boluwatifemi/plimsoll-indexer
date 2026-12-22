@@ -279,6 +279,16 @@ func (p *Poster) postOne(ctx context.Context, sac, code, issuer string) error {
 		return err
 	}
 
+	unauthorized, err := horizon.ParseAmount(b.Unauthorized)
+	if err != nil {
+		return fmt.Errorf("parse unauthorized supply: %w", err)
+	}
+	if unauthorized.Sign() > 0 {
+		p.Log.Warn("asset has unauthorized balances; skipping supply post",
+			"code", code, "issuer", issuer, "sac", sac, "unauthorized_amount", unauthorized.String())
+		return nil
+	}
+
 	// The ledger in the breakdown is the one Horizon read the balances at. It
 	// is never rewritten to the RPC's head: that would label one ledger's
 	// balances with another's number, and the label is hashed and posted on

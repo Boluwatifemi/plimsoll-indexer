@@ -52,6 +52,9 @@ Any of them may also carry `protocol_version`, a semver string, in its data map
 (plimsoll-contracts#287). It is stored per event record and is `NULL` when the
 event does not send a valid one; it never fails decoding.
 
+`INGEST_EVENT_TYPES` (`soroban.EventFilter`) limits which of them become typed
+rows; `raw_events` always keeps all. A new event needs an entry in `eventNeeds`.
+
 Every stored raw event also records the contract code that emitted it
 (`contract_wasm_hash`, `contract_version`): upgrade events open a code epoch,
 and the `contract_code` job reads the live instance once per epoch. It is

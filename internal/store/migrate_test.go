@@ -452,3 +452,46 @@ func TestMigrateReadsCommaJoinedNames(t *testing.T) {
 		t.Fatalf("recorded names = %q", got)
 	}
 }
+
+// The preview lists what migrate would run, and changes nothing.
+func TestPreviewMigrations(t *testing.T) {
+	ctx := context.Background()
+	url := newDatabase(t)
+	p := testPool(t, url)
+
+	all, err := PreviewMigrations(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != len(embeddedVersions(t)) || all[0].Name != "0001_initial" {
+		t.Fatalf("an empty database has %d pending migrations, first %+v", len(all), all[0].Name)
+	}
+	if tableExists(t, p, "schema_migrations") || tableExists(t, p, "assets") {
+		t.Fatal("the preview wrote to the database")
+	}
+
+	one := fstest.MapFS{"0001_numbers.sql": {Data: []byte(`CREATE TABLE numbers (n INT)`)}}
+	if err := migrate(ctx, p, one); err != nil {
+		t.Fatal(err)
+	}
+	two := fstest.MapFS{
+		"0001_numbers.sql": one["0001_numbers.sql"],
+		"0002_more.sql":    {Data: []byte(`CREATE TABLE extra (x INT)`)},
+	}
+	pending, err := previewMigrations(ctx, p, two)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []PendingMigration{{Name: "0002_more", SQL: "CREATE TABLE extra (x INT)"}}; !slices.Equal(pending, want) {
+		t.Fatalf("pending = %+v, want %+v", pending, want)
+	}
+	if tableExists(t, p, "extra") || !slices.Equal(appliedNames(t, url), []string{"numbers"}) {
+		t.Fatal("the preview applied a migration")
+	}
+	if err := migrate(ctx, p, two); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := previewMigrations(ctx, p, two); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after migrating = %+v, %v", pending, err)
+	}
+}

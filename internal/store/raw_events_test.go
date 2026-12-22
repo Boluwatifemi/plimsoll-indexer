@@ -226,7 +226,7 @@ func TestReplayRebuildsTheTypedTablesOnAnEmptyDatabase(t *testing.T) {
 	}
 
 	// A batch of 2 makes the replay page through the six events.
-	stats, err := empty.ReplayRawEvents(ctx, 2)
+	stats, err := empty.ReplayRawEvents(ctx, 2, soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestReplayRebuildsTheTypedTablesOnAnEmptyDatabase(t *testing.T) {
 		t.Fatalf("replayed tables differ from ingested ones:\n got %v\nwant %v", got, want)
 	}
 
-	if _, err := empty.ReplayRawEvents(ctx, 500); err != nil {
+	if _, err := empty.ReplayRawEvents(ctx, 500, soroban.EventFilter{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := typedRows(t, emptyURL); !reflect.DeepEqual(got, want) {
@@ -257,11 +257,39 @@ func TestReplayStopsAtAnEventItCannotDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := s.ReplayRawEvents(ctx, 500)
+	stats, err := s.ReplayRawEvents(ctx, 500, soroban.EventFilter{})
 	if err == nil || !strings.Contains(err.Error(), bad.ID) {
 		t.Fatalf("err = %v, want the replay to stop at %s", err, bad.ID)
 	}
 	if stats.Events != 0 {
 		t.Fatalf("stats = %+v; the failing batch must not be counted", stats)
+	}
+}
+
+// Narrowing the filter leaves rows out of a replay; widening it and replaying
+// again brings them back from the raw events.
+func TestReplayFollowsTheEventFilter(t *testing.T) {
+	ctx := context.Background()
+	raw, _ := rawSplit(t, rawPage(t))
+	s, url := openStore(t)
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 105, raw, nil); err != nil {
+		t.Fatal(err)
+	}
+	filter, err := soroban.ParseEventFilter("asset_listed,supply_posted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReplayRawEvents(ctx, 500, filter); err != nil {
+		t.Fatal(err)
+	}
+	rows := typedRows(t, url)
+	if len(rows["assets"]) != 1 || len(rows["supply_snapshots"]) != 1 || len(rows["reserve_reports"]) != 0 || len(rows["reporters"]) != 0 {
+		t.Fatalf("filtered replay stored %v", rows)
+	}
+	if _, err := s.ReplayRawEvents(ctx, 500, soroban.EventFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := typedRows(t, url); len(rows["reserve_reports"]) != 1 || len(rows["reporters"]) != 1 {
+		t.Fatalf("full replay stored %v", rows)
 	}
 }

@@ -23,7 +23,9 @@ type Backfiller struct {
 	Store             backfillStore
 	ContractIDs       []string
 	NetworkPassphrase string
-	Log               *slog.Logger
+	// Events selects the event types decoded into typed rows.
+	Events soroban.EventFilter
+	Log    *slog.Logger
 }
 
 // Run ingests every ledger in the inclusive range. Event IDs match RPC cursors,
@@ -51,7 +53,7 @@ func (b *Backfiller) Run(ctx context.Context, from, to uint32) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("read ledger %d: %w", ledger, err)
 		}
-		raw, events, err := decodeLedger(lcm, b.NetworkPassphrase, b.ContractIDs)
+		raw, events, err := decodeLedger(lcm, b.NetworkPassphrase, b.ContractIDs, b.Events)
 		if err != nil {
 			return fmt.Errorf("decode ledger %d: %w", ledger, err)
 		}
@@ -93,7 +95,7 @@ func afterLedgerCursor(ledger uint32) string {
 	}).String()
 }
 
-func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []string) ([]soroban.RawEvent, []any, error) {
+func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []string, filter soroban.EventFilter) ([]soroban.RawEvent, []any, error) {
 	reader, err := ingest.NewLedgerTransactionReaderFromLedgerCloseMeta(passphrase, lcm)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create transaction reader: %w", err)
@@ -130,7 +132,7 @@ func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []stri
 					continue
 				}
 				raw = append(raw, soroban.NewRawEvent(info))
-				decodedEvent, err := soroban.Decode(info)
+				decodedEvent, err := filter.Decode(info)
 				if err != nil {
 					return nil, nil, err
 				}

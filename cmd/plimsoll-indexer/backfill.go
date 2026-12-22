@@ -97,6 +97,7 @@ func runBackfillCommand(args []string) int {
 		Store:             db,
 		ContractIDs:       []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		NetworkPassphrase: cfg.NetworkPassphrase,
+		Events:            cfg.EventFilter,
 		Log:               log.With("job", "backfill"),
 	}
 	if err := backfiller.Run(ctx, uint32(*from), uint32(*to)); err != nil {

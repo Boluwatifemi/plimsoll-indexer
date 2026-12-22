@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,6 +61,8 @@ type fake struct {
 	progress           map[string]store.Progress
 	attestation        map[string]store.Attestation
 	disputes           map[string][]coverage.Dispute
+	allDisputes        []coverage.Dispute
+	disputeQuery       store.DisputeFilter
 	vaults             map[string]coverage.Vault
 	tomlSnapshots      map[string]coverage.IssuerTomlSnapshot
 	audit              []store.AuditEvent
@@ -154,6 +157,16 @@ func (f *fake) GetAsset(_ context.Context, s string) (coverage.Asset, error) {
 		}
 	}
 	return coverage.Asset{}, store.ErrNotFound
+}
+
+func (f *fake) GetAssets(_ context.Context, sacs []string) ([]coverage.Asset, error) {
+	var out []coverage.Asset
+	for _, a := range f.assets {
+		if slices.Contains(sacs, a.SAC) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 func (f *fake) LatestSupplies(_ context.Context, sacs []string) (map[string]*coverage.Supply, error) {
@@ -270,6 +283,11 @@ func (f *fake) Disputes(_ context.Context, s, status string, _, offset int) ([]c
 		return nil, nil
 	}
 	return filtered[offset:], nil
+}
+
+func (f *fake) ListDisputes(_ context.Context, q store.DisputeFilter, limit, offset int) ([]coverage.Dispute, error) {
+	f.disputeQuery = q
+	return f.allDisputes[min(offset, len(f.allDisputes)):min(offset+limit, len(f.allDisputes))], nil
 }
 
 func TestReporterListFiltersSortsAndPages(t *testing.T) {
