@@ -670,6 +670,45 @@ schemas:
         type: string
         format: date-time
     required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+  GovernanceVotes:
+    type: object
+    properties:
+      latest_ledger:
+        type: integer
+        description: The latest ledger the indexer has scanned.
+      votes:
+        type: array
+        items:
+          $ref: '#/components/schemas/GovernanceVote'
+    required: [latest_ledger, votes]
+  GovernanceVote:
+    type: object
+    properties:
+      id:
+        type: string
+      contract:
+        type: string
+      contract_name:
+        type: [string, "null"]
+      action:
+        type: string
+        enum: [upgrade]
+      wasm_hash:
+        type: string
+      proposed_ledger:
+        type: integer
+      proposed_at:
+        type: string
+        format: date-time
+      proposed_tx_hash:
+        type: string
+      executable_at_ledger:
+        type: integer
+      ready:
+        type: boolean
+      ledgers_remaining:
+        type: integer
+    required: [id, contract, contract_name, action, wasm_hash, proposed_ledger, proposed_at, proposed_tx_hash, executable_at_ledger, ready, ledgers_remaining]
   TimeLockedActions:
     type: object
     properties:

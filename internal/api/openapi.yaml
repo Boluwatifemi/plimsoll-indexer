@@ -1361,6 +1361,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/governance/votes:
+    get:
+      summary: List active on-chain governance votes
+      description: >
+        Active upgrade proposals on Plimsoll contracts. Pending contract upgrades are
+        the governance actions the contracts expose today. Each vote is derived from
+        upgrade_proposed events and is active until upgrade_executed,
+        upgrade_cancelled or a later proposal supersedes it. ready and
+        ledgers_remaining are measured against latest_ledger.
+      operationId: listGovernanceVotes
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Active governance votes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceVotes'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
   /v1/admin/time-locked-actions:
     get:
       summary: List time-locked admin actions on the Plimsoll contracts
@@ -2553,6 +2574,45 @@ components:
           type: string
           format: date-time
       required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+    GovernanceVotes:
+      type: object
+      properties:
+        latest_ledger:
+          type: integer
+          description: The latest ledger the indexer has scanned.
+        votes:
+          type: array
+          items:
+            $ref: '#/components/schemas/GovernanceVote'
+      required: [latest_ledger, votes]
+    GovernanceVote:
+      type: object
+      properties:
+        id:
+          type: string
+        contract:
+          type: string
+        contract_name:
+          type: [string, "null"]
+        action:
+          type: string
+          enum: [upgrade]
+        wasm_hash:
+          type: string
+        proposed_ledger:
+          type: integer
+        proposed_at:
+          type: string
+          format: date-time
+        proposed_tx_hash:
+          type: string
+        executable_at_ledger:
+          type: integer
+        ready:
+          type: boolean
+        ledgers_remaining:
+          type: integer
+      required: [id, contract, contract_name, action, wasm_hash, proposed_ledger, proposed_at, proposed_tx_hash, executable_at_ledger, ready, ledgers_remaining]
     TimeLockedActions:
       type: object
       properties:

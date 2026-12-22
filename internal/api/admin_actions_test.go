@@ -31,6 +31,44 @@ func serverForNetwork(f *fake) *httptest.Server {
 	return httptest.NewServer(s.Handler())
 }
 
+func TestGovernanceVotesEndpoint(t *testing.T) {
+	hash := strings.Repeat("cd", 32)
+	f := newFake()
+	f.progress[store.ContractIngestCursorName(ledgerID)] = store.Progress{ScannedLedger: 100}
+	f.timeLocked = []store.TimeLockedAction{
+		{Contract: ledgerID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionPending,
+			ProposedEventID: "e1", ProposedLedger: 10, ProposedAt: now, ProposedTxHash: "tx1", ExecutableAtLedger: 90},
+		{Contract: registryID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionPending,
+			ProposedEventID: "e2", ProposedLedger: 20, ProposedAt: now, ProposedTxHash: "tx2", ExecutableAtLedger: 140},
+		{Contract: ledgerID, Action: store.ActionUpgrade, WasmHash: hash, Status: store.ActionCancelled,
+			ProposedEventID: "e0", ProposedLedger: 5, ProposedAt: now, ProposedTxHash: "tx0", ExecutableAtLedger: 50},
+	}
+	srv := serverForNetwork(f)
+	defer srv.Close()
+
+	body := get(t, srv, "/v1/governance/votes", http.StatusOK)
+	if body["latest_ledger"].(float64) != 100 {
+		t.Fatalf("body = %+v", body)
+	}
+	votes := body["votes"].([]any)
+	if len(votes) != 2 {
+		t.Fatalf("votes = %+v", votes)
+	}
+	ready := votes[0].(map[string]any)
+	if ready["id"] != "e1" || ready["contract_name"] != "coverage_ledger" || ready["ready"] != true ||
+		ready["ledgers_remaining"].(float64) != 0 || ready["wasm_hash"] != hash {
+		t.Errorf("ready vote = %+v", ready)
+	}
+	waiting := votes[1].(map[string]any)
+	if waiting["contract_name"] != "reporter_registry" || waiting["ready"] != false ||
+		waiting["ledgers_remaining"].(float64) != 40 {
+		t.Errorf("waiting vote = %+v", waiting)
+	}
+	if got := get(t, srv, "/v1/governance/votes?limit=0", http.StatusBadRequest); got["code"] != "invalid_limit" {
+		t.Errorf("bad limit = %+v", got)
+	}
+}
+
 func TestTimeLockedActionsEndpoint(t *testing.T) {
 	hash := strings.Repeat("ab", 32)
 	resolved := uint32(30)

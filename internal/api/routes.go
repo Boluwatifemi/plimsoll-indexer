@@ -1517,6 +1517,31 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/governance/votes",
+			Handle:  (*Server).governanceVotes,
+			Doc: `
+summary: List active on-chain governance votes
+description: >
+  Active upgrade proposals on Plimsoll contracts. Pending contract upgrades are
+  the governance actions the contracts expose today. Each vote is derived from
+  upgrade_proposed events and is active until upgrade_executed,
+  upgrade_cancelled or a later proposal supersedes it. ready and
+  ledgers_remaining are measured against latest_ledger.
+operationId: listGovernanceVotes
+parameters:
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Active governance votes
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/GovernanceVotes'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/admin/time-locked-actions",
 			Handle:  (*Server).timeLockedActions,
 			Doc: `
