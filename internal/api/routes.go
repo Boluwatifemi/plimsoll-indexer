@@ -1700,6 +1700,43 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'`,
 		},
 		{
+			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/stream",
+			Handle:  (*Server).assetEvents,
+			Doc: `
+summary: Stream ingested contract events for an asset
+operationId: streamAssetEvents
+description: |
+  Emits asset_listed, supply_posted and reserve_posted frames for this asset
+  as they commit during ingestion. Frames use the same event payloads as
+  GET /v1/events and support Last-Event-ID replay.
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - name: Last-Event-ID
+    in: header
+    required: false
+    description: Event id to resume after; the last id the client received.
+    schema:
+      type: string
+responses:
+  '200':
+    description: Server-sent event stream containing this asset's events
+    content:
+      text/event-stream:
+        schema:
+          type: string
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'
+  '503':
+    description: Streaming is not configured, or the subscriber cap is reached
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
 			Method:  "POST",
 			Pattern: "/v1/webhooks",
 			Handle:  (*Server).createWebhook,
