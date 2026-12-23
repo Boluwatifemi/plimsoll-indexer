@@ -1524,22 +1524,6 @@ func (s *Server) coverageNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) reportCount(w http.ResponseWriter, r *http.Request) {
-	sac, ok := parseSAC(w, r)
-	if !ok {
-		return
-	}
-	if !s.requireAsset(w, r, sac) {
-		return
-	}
-	count, err := s.Store.ReportHistoryCount(r.Context(), sac)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"count": count})
-}
-
 func (s *Server) auditHistory(w http.ResponseWriter, r *http.Request) {
 	sac, ok := parseSAC(w, r)
 	if !ok {
