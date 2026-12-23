@@ -100,10 +100,11 @@ type Config struct {
 	WebhookSigningSecret string
 	WebhookInterval      time.Duration
 	// SlackWebhookURL and DiscordWebhookURL receive coverage drop alerts.
-	SlackWebhookURL   string
-	DiscordWebhookURL string
-	IngestInterval    time.Duration
-	PostInterval      time.Duration
+	SlackWebhookURL    string
+	DiscordWebhookURL  string
+	CoverageGapLedgers uint32
+	IngestInterval     time.Duration
+	PostInterval       time.Duration
 	// ReconcileInterval is how often contract state is read back to repair
 	// what event ingestion missed. Each pass is a handful of simulations per
 	// asset, so it can be infrequent.
@@ -337,6 +338,15 @@ func Validate() (Config, Report) {
 	}
 
 	c.loadRPCEndpoints(&rep, preset)
+
+	gapLedgersValue := envOr("COVERAGE_GAP_LEDGERS", "100")
+	i = rep.add("COVERAGE_GAP_LEDGERS", "positive uint32", gapLedgersValue, false, false)
+	gapLedgers, err := strconv.ParseUint(gapLedgersValue, 10, 32)
+	if err != nil || gapLedgers == 0 {
+		rep.fail(i, fmt.Errorf("COVERAGE_GAP_LEDGERS %q must be a positive uint32", gapLedgersValue))
+	} else {
+		c.CoverageGapLedgers = uint32(gapLedgers)
+	}
 
 	i = rep.add("HORIZON_URL", "URL", c.HorizonURL, false, false)
 	if c.HorizonURL == "" {

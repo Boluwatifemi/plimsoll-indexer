@@ -221,12 +221,19 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RPCs:                   rpcClients,
 		RPCURLs:                cfg.RPCURLs,
 		Store:                  db,
+		SupplyDropDispatcher:   webhookDispatcher,
 		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
+	}
+	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
+		ingester.SupplyDropNotifier = &worker.CoverageDropNotifier{
+			SlackURL:   cfg.SlackWebhookURL,
+			DiscordURL: cfg.DiscordWebhookURL,
+		}
 	}
 	if observations != nil {
 		ingester.Metrics = observations
@@ -274,6 +281,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		reconcileLog.Error("initial reconcile failed", "err", err)
 	}
 	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+
+	gapLog := loggers.worker.With("job", "coverage-gap")
+	coverageGapMonitor := &worker.CoverageGapMonitor{
+		Store:     db,
+		RPC:       rpc,
+		Threshold: cfg.CoverageGapLedgers,
+		Log:       gapLog,
+	}
+	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
+		coverageGapMonitor.Notifier = &worker.CoverageDropNotifier{
+			SlackURL:   cfg.SlackWebhookURL,
+			DiscordURL: cfg.DiscordWebhookURL,
+		}
+	}
+	gapLog.Info("coverage gap detection enabled", "threshold_ledgers", cfg.CoverageGapLedgers)
+	if err := coverageGapMonitor.Run(ctx); err != nil {
+		gapLog.Error("initial coverage gap check failed", "err", err)
+	}
+	jobs.startEvery(ctx, "coverage-gap", cfg.IngestInterval, gapLog, coverageGapMonitor.Run)
 
 	// Records which code each contract runs, so stored events carry the
 	// version that emitted them (#283). Reads the chain only for a contract

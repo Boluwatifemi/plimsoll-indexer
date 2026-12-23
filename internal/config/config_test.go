@@ -84,12 +84,40 @@ func setBase(t *testing.T) {
 		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"COVERAGE_GAP_LEDGERS",
 	} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("COVERAGE_LEDGER_ID", testContract)
 	t.Setenv("REPORTER_REGISTRY_ID", testContract)
+}
+
+func TestCoverageGapLedgerThreshold(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CoverageGapLedgers != 100 {
+		t.Fatalf("default coverage gap threshold = %d, want 100", got.CoverageGapLedgers)
+	}
+
+	t.Setenv("COVERAGE_GAP_LEDGERS", "250")
+	got, err = Load()
+	if err != nil || got.CoverageGapLedgers != 250 {
+		t.Fatalf("custom coverage gap threshold = %d, err = %v", got.CoverageGapLedgers, err)
+	}
+
+	for _, invalid := range []string{"0", "-1", "4294967296", "nope"} {
+		t.Run(invalid, func(t *testing.T) {
+			setBase(t)
+			t.Setenv("COVERAGE_GAP_LEDGERS", invalid)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "COVERAGE_GAP_LEDGERS") {
+				t.Fatalf("Load() error = %v, want invalid threshold error", err)
+			}
+		})
+	}
 }
 
 func TestWebhookConfigurationMustBeComplete(t *testing.T) {

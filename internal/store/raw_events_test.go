@@ -203,6 +203,60 @@ func TestEveryEventIsStoredRawExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestConsecutiveRawEventsSharePayloadWithoutLosingEventIdentity(t *testing.T) {
+	ctx := context.Background()
+	s, url := openStore(t)
+	raw := []soroban.RawEvent{
+		{ID: "0001", Contract: rawTestLedgerID, Ledger: 1, TopicXDR: []string{"topic-a"}, ValueXDR: "value-a", TxHash: "tx-1"},
+		{ID: "0002", Contract: rawTestLedgerID, Ledger: 2, TopicXDR: []string{"topic-a"}, ValueXDR: "value-a", TxHash: "tx-2"},
+		{ID: "0003", Contract: rawTestLedgerID, Ledger: 3, TopicXDR: []string{"topic-b"}, ValueXDR: "value-b", TxHash: "tx-3"},
+		{ID: "0004", Contract: rawTestLedgerID, Ledger: 4, TopicXDR: []string{"topic-a"}, ValueXDR: "value-a", TxHash: "tx-4"},
+	}
+	if err := s.ApplyEvents(ctx, "raw-compaction", "", 4, raw, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.rawEventsAfter(ctx, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, raw) {
+		t.Fatalf("raw events changed during compaction:\n got %+v\nwant %+v", got, raw)
+	}
+
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var payloadCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM raw_event_payloads`).Scan(&payloadCount); err != nil {
+		t.Fatal(err)
+	}
+	if payloadCount != 3 {
+		t.Fatalf("stored %d payloads, want 3 consecutive runs", payloadCount)
+	}
+
+	rows, err := conn.Query(ctx, `SELECT id, payload_id FROM raw_events ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := map[string]string{"0001": "0001", "0002": "0001", "0003": "0003", "0004": "0004"}
+	for rows.Next() {
+		var id, payloadID string
+		if err := rows.Scan(&id, &payloadID); err != nil {
+			t.Fatal(err)
+		}
+		if payloadID != want[id] {
+			t.Errorf("event %s payload id = %s, want %s", id, payloadID, want[id])
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A database that has only the raw events gets the same typed tables from a
 // replay as ingestion built, and replaying again changes nothing.
 func TestReplayRebuildsTheTypedTablesOnAnEmptyDatabase(t *testing.T) {
