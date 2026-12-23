@@ -1492,6 +1492,151 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/reporters/banned",
+			Handle:  (*Server).bannedReporters,
+			Doc: `
+summary: List permanently banned reporter addresses
+description: Newest ban first. X-Total-Count is the number of banned addresses.
+operationId: listBannedReporters
+parameters:
+  - $ref: '#/components/parameters/Limit'
+  - $ref: '#/components/parameters/Offset'
+responses:
+  '200':
+    description: One page of banned reporters
+    headers:
+      X-Total-Count:
+        description: Number of banned addresses
+        schema:
+          type: integer
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            banned_reporters:
+              type: array
+              items:
+                $ref: '#/components/schemas/BannedReporter'
+            next_offset:
+              type: integer
+              description: Offset of the next page; absent on the last page
+          required:
+            - banned_reporters
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/delegation",
+			Handle:  (*Server).reporterDelegation,
+			Doc: `
+summary: Delegation relationships of a reporter address
+description: >-
+  The delegate the address appointed to post on its behalf, the reporters that
+  currently delegate to it, and its appointment history newest first.
+operationId: getReporterDelegation
+parameters:
+  - name: address
+    in: path
+    required: true
+    description: Stellar account (G...) or contract (C...) address
+    schema:
+      type: string
+      pattern: '^[GC][A-Z2-7]{55}$'
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Delegation relationships; empty for an address with none
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterDelegation'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/admin/materialized-views",
+			Handle:  (*Server).listMaterializedViews,
+			Doc: `
+summary: List materialized views and their last manual rebuild
+operationId: listMaterializedViews
+security:
+  - WebhookAdminAuth: []
+responses:
+  '200':
+    description: Materialized views in the indexer schema
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            materialized_views:
+              type: array
+              items:
+                $ref: '#/components/schemas/MaterializedView'
+          required:
+            - materialized_views
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/materialized-views/{name}/refresh",
+			Handle:  (*Server).refreshMaterializedView,
+			Doc: `
+summary: Rebuild a materialized view now
+description: >-
+  For operators who changed the rows a view summarises outside ingestion.
+  With concurrently=true the view stays readable during the rebuild; this
+  needs a unique index on the view.
+operationId: refreshMaterializedView
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: name
+    in: path
+    required: true
+    schema:
+      type: string
+      example: latest_coverage
+  - name: concurrently
+    in: query
+    required: false
+    schema:
+      type: boolean
+      default: false
+responses:
+  '200':
+    description: The view was rebuilt
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ViewRefresh'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '404':
+    description: No materialized view with that name
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '409':
+    description: A rebuild of this view is already running
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/proof",
 			Handle:  (*Server).reserveProof,
 			Doc: `
@@ -1548,6 +1693,103 @@ responses:
     $ref: '#/components/responses/InvalidRequest'
   '404':
     description: No reporter with this address is indexed
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/contributions",
+			Handle:  (*Server).reporterContributions,
+			Doc: `
+summary: Get per-asset coverage share list for a reporter
+operationId: reporterContributions
+description: >
+  Lists every asset where this reporter has posted a reserve report, along with
+  their per-asset coverage share (bps) and tier. This is useful for
+  credentialing/whitelisting a reporter's coverage across the protocol.
+parameters:
+  - $ref: '#/components/parameters/ReporterAddress'
+  - name: min_tier
+    in: query
+    required: false
+    description: Minimum tier level to include (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+    schema:
+      type: integer
+      enum: [1, 2, 3]
+      default: 1
+  - name: min_bps
+    in: query
+    required: false
+    description: Minimum coverage in basis points to include
+    schema:
+      type: integer
+      minimum: 0
+      maximum: 4294967295
+      default: 0
+  - name: limit
+    in: query
+    required: false
+    description: Maximum number of assets to return (1-1000)
+    schema:
+      type: integer
+      minimum: 1
+      maximum: 1000
+      default: 100
+  - name: offset
+    in: query
+    required: false
+    description: Number of assets to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+responses:
+  '200':
+    description: Per-asset coverage share list for the reporter
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            contributions:
+              type: array
+              items:
+                type: object
+                properties:
+                  sac:
+                    type: string
+                    description: Asset contract address
+                  code:
+                    type: string
+                    description: Asset code
+                  issuer:
+                    type: string
+                    description: Asset issuer address
+                  tier:
+                    type: integer
+                    description: Report tier (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+                  bps:
+                    type: integer
+                    description: Coverage in basis points (null when nothing is owed)
+                  as_of:
+                    type: string
+                    format: date-time
+                    description: Report as_of timestamp
+                  reporter:
+                    type: string
+                    description: Reporter address
+                  doc_uri:
+                    type: string
+                    description: Report document URI
+                required: [sac, tier, bps, as_of, reporter]
+            total_assets:
+              type: integer
+              description: Total number of assets the reporter has reports for
+          required: [contributions]
+  '400':
+    description: Invalid request parameter
     content:
       application/json:
         schema:

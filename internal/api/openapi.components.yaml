@@ -68,6 +68,15 @@ parameters:
     schema:
       type: integer
       minimum: 1
+  Offset:
+    name: offset
+    in: query
+    required: false
+    description: Number of rows to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   InvalidRequest:
     description: Invalid request parameter
