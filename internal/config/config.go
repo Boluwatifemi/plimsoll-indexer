@@ -141,6 +141,14 @@ type Config struct {
 	// RetentionDays is how long snapshots, reports and breakdowns are kept.
 	// Zero keeps them forever.
 	RetentionDays int
+	// LogRotationMaxMB is the maximum size in megabytes before log rotation occurs.
+	LogRotationMaxMB int
+	// LogRotationMaxBackups is the maximum number of old log files to retain.
+	LogRotationMaxBackups int
+	// LogRotationMaxAge is the maximum number of days to retain old log files.
+	LogRotationMaxAge int
+	// LogRotationCompress determines if rotated log files should be compressed.
+	LogRotationCompress bool
 	// GraphQLEnabled mounts /graphql. It is off by default.
 	GraphQLEnabled bool
 	MetricsEnabled bool
