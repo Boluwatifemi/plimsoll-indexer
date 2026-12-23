@@ -10,6 +10,7 @@ import (
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/xdr"
+	"go.opentelemetry.io/otel"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/horizon"
@@ -218,7 +219,10 @@ func (p *Poster) crossCheck(ctx context.Context, b horizon.Breakdown, code, issu
 // seconds, so a second look is often enough for the two to line up.
 const crossCheckAttempts = 2
 
-func (p *Poster) Run(ctx context.Context) error {
+func (p *Poster) Run(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "poster.run")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	if p.Lock != nil {
 		unlock, err := p.Lock.TryPostLock(ctx)
 		if errors.Is(err, store.ErrLockNotAcquired) {

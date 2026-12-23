@@ -54,6 +54,11 @@ type Coverage {
   docUri: String!
 }
 
+type CoverageUpdate {
+  sac: ID!
+  coverage: Coverage
+}
+
 type Reporter {
   address: String!
   role: String!
@@ -76,4 +81,9 @@ type Query {
   reportHistory(sac: ID!, limit: Int = 100): [Report!]!
   "Active registered reporters."
   reporters: [Reporter!]!
+}
+
+type Subscription {
+  "Current coverage, sent initially and whenever a supply or reserve report changes."
+  coverageUpdated(sac: ID!, minTier: Int = 1): CoverageUpdate!
 }

@@ -11,10 +11,12 @@ import (
 	"time"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"go.opentelemetry.io/otel"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 )
 
 const (
@@ -71,8 +73,10 @@ type Ingester struct {
 	// OnProgress, when set, is called after each page with the ledger the
 	// scan has reached. Reindex uses it to report progress every 1 000
 	// ledgers; normal ingestion leaves it nil.
-	OnProgress func(scannedLedger uint32)
-	Metrics    ingestMetrics
+	OnProgress           func(scannedLedger uint32)
+	Metrics              ingestMetrics
+	SupplyDropNotifier   supplyDropNotifier
+	SupplyDropDispatcher *webhook.Dispatcher
 	// Events selects the event types decoded into typed rows. Every event is
 	// still kept in raw_events, so a wider filter can be applied later with
 	// replay.
@@ -86,7 +90,10 @@ type Ingester struct {
 }
 
 // Run pulls every available page once. Call it on a ticker.
-func (in *Ingester) Run(ctx context.Context) error {
+func (in *Ingester) Run(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.run")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	contractIDs := uniqueStrings(in.ContractIDs)
 	if len(contractIDs) == 0 {
 		return nil
@@ -251,9 +258,14 @@ func (in *Ingester) runStream(ctx context.Context, cursorName string, contractID
 		if err != nil {
 			return err
 		}
+		supplyDrops, err := in.findSupplyDrops(ctx, decoded)
+		if err != nil {
+			return err
+		}
 		if err := in.Store.ApplyEvents(ctx, cursorName, resp.Cursor, resp.LatestLedger, raw, decoded); err != nil {
 			return fmt.Errorf("apply events: %w", err)
 		}
+		in.notifySupplyDrops(ctx, supplyDrops)
 		if resp.LatestLedger > 0 {
 			if resp.LatestLedger >= progress.ScannedLedger && progress.ScannedLedger > 0 {
 				metrics.IngestLagLedgers.Set(float64(resp.LatestLedger - progress.ScannedLedger))
@@ -331,7 +343,10 @@ func (in *Ingester) waitForWriteCapacity(ctx context.Context) error {
 // within one ledger of registration. Writing the same event twice is
 // harmless: rows are keyed by event id and reporter changes are ordered by
 // ledger.
-func (in *Ingester) RunReporters(ctx context.Context) error {
+func (in *Ingester) RunReporters(ctx context.Context) (spanErr error) {
+	ctx, span := otel.Tracer("plimsoll-indexer/worker").Start(ctx, "ingest.reporters")
+	defer func() { finishWorkerSpan(span, spanErr) }()
+
 	if in.RegistryID == "" {
 		return errors.New("reporter registry id is not configured")
 	}

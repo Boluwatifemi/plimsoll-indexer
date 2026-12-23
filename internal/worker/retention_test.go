@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"testing"
 	"time"
 
@@ -102,5 +103,15 @@ func TestRetentionReportsVacuumError(t *testing.T) {
 	}
 	if err := newRetention(db, 365, time.Now()).Run(context.Background()); err == nil {
 		t.Fatal("want vacuum error")
+	}
+}
+
+func TestRetentionWorkerNoopWhenDisabled(t *testing.T) {
+	r := &Retention{
+		Days: 0,
+		Log:  slog.New(slog.NewTextHandler(os.Stdout, nil)),
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

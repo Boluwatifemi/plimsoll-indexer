@@ -24,9 +24,10 @@ const migrationLockKey = int64(0x706c696d2d6d6967) // "plim-mig" in hex ASCII
 var migrationFileName = regexp.MustCompile(`^([0-9]{4})_([a-z0-9_]+)\.sql$`)
 
 type migration struct {
-	Version int
-	Name    string
-	SQL     string
+	Version     int
+	Name        string
+	SQL         string
+	RollbackSQL string
 }
 
 // key is how a migration is recorded: its version alone does not identify it.
@@ -66,6 +67,12 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 			return nil, fmt.Errorf("read migration %q: %w", e.Name(), err)
 		}
 		out = append(out, migration{Version: version, Name: m[2], SQL: string(body)})
+	}
+	for i := range out {
+		rbName := fmt.Sprintf("%04d_%s.down.sql", out[i].Version, out[i].Name)
+		if rbBody, err := fs.ReadFile(fsys, rbName); err == nil {
+			out[i].RollbackSQL = string(rbBody)
+		}
 	}
 	// Versions must cover 1..N without gaps. Equal versions are allowed and run
 	// in name order: they are changes that landed together from separate
@@ -249,6 +256,93 @@ func RunMigrations(ctx context.Context, url string) error {
 	}
 	defer pool.Close()
 	return migrate(ctx, pool, migrationsFS())
+}
+
+// RollbackMigration rolls back the last N applied migrations.
+func RollbackMigration(ctx context.Context, url string, steps int) error {
+	pool, err := migrationPool(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	migrations, err := loadMigrations(migrationsFS())
+	if err != nil {
+		return err
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin rollback: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+
+	var recorded bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('schema_migrations') IS NOT NULL`).Scan(&recorded); err != nil {
+		return fmt.Errorf("look up schema_migrations: %w", err)
+	}
+	if !recorded {
+		return fmt.Errorf("no applied migrations to rollback")
+	}
+
+	rows, err := tx.Query(ctx, `SELECT name FROM schema_migrations ORDER BY applied_at DESC, version DESC`)
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+	appliedNames, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+
+	mMap := make(map[string]migration)
+	for _, m := range migrations {
+		mMap[m.key()] = m
+	}
+
+	rolledBack := 0
+	for _, name := range appliedNames {
+		if rolledBack >= steps {
+			break
+		}
+		m, ok := mMap[name]
+		if !ok {
+			// Fallback if name in DB doesn't match key exactly but matches Name
+			found := false
+			for _, mig := range migrations {
+				if mig.Name == name {
+					m = mig
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("migration %q not found in definition", name)
+			}
+		}
+
+		if m.RollbackSQL == "" {
+			return fmt.Errorf("migration %04d_%s has no rollback script", m.Version, m.Name)
+		}
+
+		if _, err := tx.Exec(ctx, m.RollbackSQL); err != nil {
+			return fmt.Errorf("rollback migration %04d_%s: %w", m.Version, m.Name, err)
+		}
+
+		if _, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE name = $1`, name); err != nil {
+			return fmt.Errorf("remove migration record %s: %w", name, err)
+		}
+		rolledBack++
+	}
+
+	if rolledBack == 0 {
+		return fmt.Errorf("no migrations rolled back")
+	}
+
+	return tx.Commit(ctx)
 }
 
 func migrationPool(ctx context.Context, url string) (*pgxpool.Pool, error) {

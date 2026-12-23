@@ -14,6 +14,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          # setup-go's module cache stores the downloaded Go toolchain, which
+          # collides on restore (tar "File exists") and intermittently fails
+          # the job. Disable it; deps are small and re-fetch quickly.
+          cache: false
       - name: gofmt
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: Vet
@@ -40,6 +44,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
@@ -63,6 +68,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: New migrations upgrade the production schema
         run: scripts/ci-migration-compat.sh HEAD^1
 
@@ -82,6 +88,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: Pull Quickstart
         run: docker pull --quiet "$PLIMSOLL_E2E_IMAGE"
       - name: Smoke test against a local Quickstart node

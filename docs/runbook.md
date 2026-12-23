@@ -46,11 +46,16 @@ documented below and prints a table of variable, expected type, current value
 | `HORIZON_URL` | preset | |
 | `STELLAR_NETWORK_PASSPHRASE` | preset | Must match the network, or signed posts are rejected. |
 | `HORIZON_CHECK_URL` | empty | Second, independently operated Horizon. Empty disables the cross-check. |
+| `BOND_CONTRACT_ID` | empty | Contract that emits coverage bond events. Set it to index bond deposits and forfeitures; look for `coverage bond indexing enabled` at startup. |
 | `START_LEDGER` | `0` | First ledger to ingest. `0` or a ledger in the future means "latest"; older than RPC retention is clamped. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. Ignored when `SUPPLY_POSTER_SECRET_NAME` is set. |
 | `SECRETS_PROVIDER` | `env` | `env`, `ssm` (AWS Systems Manager Parameter Store) or `gcp` (GCP Secret Manager). |
 | `SUPPLY_POSTER_SECRET_NAME` | empty | SSM parameter or GCP secret holding the poster secret. Empty keeps `SUPPLY_POSTER_SECRET`. |
 | `DATABASE_PASSWORD_SECRET_NAME` | empty | SSM parameter or GCP secret holding the database password. Empty keeps the password in `DATABASE_URL`. |
+| `DATABASE_POOL_MAX_CONNS` | `0` | Maximum Postgres connections in the pool. `0` keeps the pgx default (max(4, NumCPU)). |
+| `DATABASE_POOL_MAX_CONN_IDLE_TIME` | `30m` | How long a pooled connection may sit idle before it is closed. `0` keeps the pgx default (30m). |
+| `DATABASE_AUTO_MIGRATE` | `true` | Apply pending schema migrations on startup. Set `false` when migrations run as a separate step. |
+| `API_KEY_AUTH_ENABLED` | `false` | Require `X-Api-Key` on premium endpoints (stats, batch, export, analytics, vault, audit and `/v1/events`). Create keys with `plimsoll-indexer keygen`. |
 | `REPORTER_STALE_THRESHOLD` | `720h` | Warn once per ingest cycle when an active reporter's newest report `as_of` is older than this duration. `0` disables the check. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. |
 | `WEBHOOK_ADMIN_TOKEN` | empty | Enables authenticated webhook management when set with `WEBHOOK_ENCRYPTION_KEY`. |
@@ -220,6 +225,20 @@ posting enabled` with the poster address. An invalid seed stops startup with
 **Rotate the poster key.** Register the new account as `SupplyPoster`, set the
 new secret, [drain and restart](runbook-poster-drain.md), confirm a post
 succeeds, then revoke the old reporter.
+
+**Rebuild a materialized view.** Ingestion refreshes `latest_coverage` after
+every batch. If rows were changed outside ingestion (a manual fix, a restore),
+rebuild it without waiting for the next batch:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $WEBHOOK_ADMIN_TOKEN" \
+  "$API/v1/admin/materialized-views/latest_coverage/refresh?concurrently=true"
+```
+
+`concurrently=true` keeps the view readable during the rebuild. `GET
+/v1/admin/materialized-views` lists the views and the last manual rebuild of
+each; every rebuild is recorded in `materialized_view_refreshes`. A second
+request for the same view while one runs answers `409`.
 
 **Ingestion stalled** (`last_event_age_seconds` high):
 

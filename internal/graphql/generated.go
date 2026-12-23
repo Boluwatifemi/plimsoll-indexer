@@ -30,6 +30,7 @@ type Config = graphql.Config[ResolverRoot, DirectiveRoot, ComplexityRoot]
 type ResolverRoot interface {
 	Asset() AssetResolver
 	Query() QueryResolver
+	Subscription() SubscriptionResolver
 }
 
 type DirectiveRoot struct {
@@ -65,6 +66,11 @@ type ComplexityRoot struct {
 		Tier             func(childComplexity int) int
 	}
 
+	CoverageUpdate struct {
+		Coverage func(childComplexity int) int
+		Sac      func(childComplexity int) int
+	}
+
 	Query struct {
 		Asset         func(childComplexity int, sac string) int
 		Assets        func(childComplexity int, minTier *int) int
@@ -95,6 +101,10 @@ type ComplexityRoot struct {
 		UpdatedAt func(childComplexity int) int
 	}
 
+	Subscription struct {
+		CoverageUpdated func(childComplexity int, sac string, minTier *int) int
+	}
+
 	Supply struct {
 		Amount        func(childComplexity int) int
 		BreakdownHash func(childComplexity int) int
@@ -121,6 +131,9 @@ type QueryResolver interface {
 	Reports(ctx context.Context, sac string) ([]*Report, error)
 	ReportHistory(ctx context.Context, sac string, limit *int) ([]*Report, error)
 	Reporters(ctx context.Context) ([]*Reporter, error)
+}
+type SubscriptionResolver interface {
+	CoverageUpdated(ctx context.Context, sac string, minTier *int) (<-chan *CoverageUpdate, error)
 }
 
 // endregion ************************** generated!.gotpl **************************
@@ -286,6 +299,19 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.Coverage.Tier(childComplexity), true
 
+	case "CoverageUpdate.coverage":
+		if e.ComplexityRoot.CoverageUpdate.Coverage == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CoverageUpdate.Coverage(childComplexity), true
+	case "CoverageUpdate.sac":
+		if e.ComplexityRoot.CoverageUpdate.Sac == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CoverageUpdate.Sac(childComplexity), true
+
 	case "Query.asset":
 		if e.ComplexityRoot.Query.Asset == nil {
 			break
@@ -446,6 +472,18 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.Reporter.UpdatedAt(childComplexity), true
 
+	case "Subscription.coverageUpdated":
+		if e.ComplexityRoot.Subscription.CoverageUpdated == nil {
+			break
+		}
+
+		args, err := ec.field_Subscription_coverageUpdated_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Subscription.CoverageUpdated(childComplexity, args["sac"].(string), args["minTier"].(*int)), true
+
 	case "Supply.amount":
 		if e.ComplexityRoot.Supply.Amount == nil {
 			break
@@ -531,6 +569,23 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 			}
 
 			return &response
+		}
+	case ast.Subscription:
+		next := ec._Subscription(ctx, opCtx.Operation.SelectionSet)
+
+		var buf bytes.Buffer
+		return func(ctx context.Context) *graphql.Response {
+			buf.Reset()
+			data := next(ctx)
+
+			if data == nil {
+				return nil
+			}
+			data.MarshalGQL(&buf)
+
+			return &graphql.Response{
+				Data: buf.Bytes(),
+			}
 		}
 
 	default:
@@ -633,6 +688,16 @@ func (ec *executionContext) childFields_Coverage(ctx context.Context, field grap
 		return ec.fieldContext_Coverage_docUri(ctx, field)
 	}
 	return nil, fmt.Errorf("no field named %q was found under type Coverage", field.Name)
+}
+
+func (ec *executionContext) childFields_CoverageUpdate(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+	switch field.Name {
+	case "sac":
+		return ec.fieldContext_CoverageUpdate_sac(ctx, field)
+	case "coverage":
+		return ec.fieldContext_CoverageUpdate_coverage(ctx, field)
+	}
+	return nil, fmt.Errorf("no field named %q was found under type CoverageUpdate", field.Name)
 }
 
 func (ec *executionContext) childFields_Report(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
@@ -944,6 +1009,28 @@ func (ec *executionContext) field_Query_supplyHistory_args(ctx context.Context, 
 		return nil, err
 	}
 	args["limit"] = arg1
+	return args, nil
+}
+
+func (ec *executionContext) field_Subscription_coverageUpdated_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "sac",
+		func(ctx context.Context, v any) (string, error) {
+			return ec.unmarshalNID2string(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["sac"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "minTier",
+		func(ctx context.Context, v any) (*int, error) {
+			return ec.unmarshalOInt2ᚖint(ctx, v)
+		})
+	if err != nil {
+		return nil, err
+	}
+	args["minTier"] = arg1
 	return args, nil
 }
 
@@ -1587,6 +1674,61 @@ func (ec *executionContext) _Coverage_docUri(ctx context.Context, field graphql.
 }
 func (ec *executionContext) fieldContext_Coverage_docUri(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("Coverage", field, false, false, "String")
+}
+
+func (ec *executionContext) _CoverageUpdate_sac(ctx context.Context, field graphql.CollectedField, obj *CoverageUpdate) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_CoverageUpdate_sac(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Sac, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
+			return ec.marshalNID2string(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_CoverageUpdate_sac(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	return graphql.NewScalarFieldContext("CoverageUpdate", field, false, false, "ID")
+}
+
+func (ec *executionContext) _CoverageUpdate_coverage(ctx context.Context, field graphql.CollectedField, obj *CoverageUpdate) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_CoverageUpdate_coverage(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			return obj.Coverage, nil
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *Coverage) graphql.Marshaler {
+			return ec.marshalOCoverage2ᚖgithubᚗcomᚋplimsollᚑprotocolᚋplimsollᚑindexerᚋinternalᚋgraphqlᚐCoverage(ctx, selections, v)
+		},
+		true,
+		false,
+	)
+}
+func (ec *executionContext) fieldContext_CoverageUpdate_coverage(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "CoverageUpdate",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_Coverage(ctx, field)
+		},
+	}
+	return fc, nil
 }
 
 func (ec *executionContext) _Query_assets(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
@@ -2281,6 +2423,50 @@ func (ec *executionContext) _Reporter_updatedAt(ctx context.Context, field graph
 }
 func (ec *executionContext) fieldContext_Reporter_updatedAt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	return graphql.NewScalarFieldContext("Reporter", field, false, false, "Time")
+}
+
+func (ec *executionContext) _Subscription_coverageUpdated(ctx context.Context, field graphql.CollectedField) (ret func(ctx context.Context) graphql.Marshaler) {
+	return graphql.ResolveFieldStream(
+		ctx,
+		ec.OperationContext,
+		field,
+		func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.fieldContext_Subscription_coverageUpdated(ctx, field)
+		},
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Subscription().CoverageUpdated(ctx, fc.Args["sac"].(string), fc.Args["minTier"].(*int))
+		},
+		nil,
+		func(ctx context.Context, selections ast.SelectionSet, v *CoverageUpdate) graphql.Marshaler {
+			return ec.marshalNCoverageUpdate2ᚖgithubᚗcomᚋplimsollᚑprotocolᚋplimsollᚑindexerᚋinternalᚋgraphqlᚐCoverageUpdate(ctx, selections, v)
+		},
+		true,
+		true,
+	)
+}
+func (ec *executionContext) fieldContext_Subscription_coverageUpdated(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Subscription",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return ec.childFields_CoverageUpdate(ctx, field)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Subscription_coverageUpdated_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
 }
 
 func (ec *executionContext) _Supply_amount(ctx context.Context, field graphql.CollectedField, obj *Supply) (ret graphql.Marshaler) {
@@ -3697,6 +3883,44 @@ func (ec *executionContext) _Coverage(ctx context.Context, sel ast.SelectionSet,
 	return out
 }
 
+var coverageUpdateImplementors = []string{"CoverageUpdate"}
+
+func (ec *executionContext) _CoverageUpdate(ctx context.Context, sel ast.SelectionSet, obj *CoverageUpdate) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, coverageUpdateImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := graphql.NewDeferredGroup(ctx)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("CoverageUpdate")
+		case "sac":
+			out.Values[i] = ec._CoverageUpdate_sac(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "coverage":
+			out.Values[i] = ec._CoverageUpdate_coverage(ctx, field, obj)
+			if out.Values[i] == graphql.RequiredNull {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	if n := len(deferred.Defers); n > 0 {
+		atomic.AddInt32(&ec.Deferred, int32(min(n, math.MaxInt32)))
+		ec.ProcessDeferredGroup(deferred)
+	}
+
+	return out
+}
+
 var queryImplementors = []string{"Query"}
 
 func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) graphql.Marshaler {
@@ -3913,6 +4137,26 @@ func (ec *executionContext) _Reporter(ctx context.Context, sel ast.SelectionSet,
 	}
 
 	return out
+}
+
+var subscriptionImplementors = []string{"Subscription"}
+
+func (ec *executionContext) _Subscription(ctx context.Context, sel ast.SelectionSet) func(ctx context.Context) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, subscriptionImplementors)
+	ctx = graphql.WithFieldContext(ctx, &graphql.FieldContext{
+		Object: "Subscription",
+	})
+	if len(fields) != 1 {
+		graphql.AddErrorf(ctx, "must subscribe to exactly one stream")
+		return nil
+	}
+
+	switch fields[0].Name {
+	case "coverageUpdated":
+		return ec._Subscription_coverageUpdated(ctx, fields[0])
+	default:
+		panic("unknown field " + strconv.Quote(fields[0].Name))
+	}
 }
 
 var supplyImplementors = []string{"Supply"}
@@ -4376,6 +4620,14 @@ func (ec *executionContext) marshalNBoolean2bool(ctx context.Context, sel ast.Se
 		graphql.AddInvalidNullFromMarshaler(ctx, "Boolean!")
 	}
 	return res
+}
+
+func (ec *executionContext) marshalNCoverageUpdate2ᚖgithubᚗcomᚋplimsollᚑprotocolᚋplimsollᚑindexerᚋinternalᚋgraphqlᚐCoverageUpdate(ctx context.Context, sel ast.SelectionSet, v *CoverageUpdate) graphql.Marshaler {
+	if v == nil {
+		graphql.AddInvalidNullError(ctx, "CoverageUpdate!")
+		return graphql.Null
+	}
+	return ec._CoverageUpdate(ctx, sel, v)
 }
 
 func (ec *executionContext) unmarshalNID2string(ctx context.Context, v any) (string, error) {

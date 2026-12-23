@@ -30,7 +30,8 @@ func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
 }
 
 func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *captureHandler) WithGroup(string) slog.Handler { return h }
 
 func (h *captureHandler) warns() []slog.Record {
 	h.mu.Lock()
@@ -287,5 +288,32 @@ func TestRateLimitTransportStopsWhenContextIsDone(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("waited %s after cancellation", elapsed)
+	}
+}
+func TestCircuitBreaker(t *testing.T) {
+	cb := NewCircuitBreaker(2, 50*time.Millisecond)
+
+	if !cb.Allow() {
+		t.Fatal("should allow initially")
+	}
+
+	cb.Failure()
+	cb.Failure()
+
+	if cb.Allow() {
+		access := cb.Allow()
+		_ = access
+		t.Fatal("should be open after threshold failures")
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	if !cb.Allow() {
+		t.Fatal("should allow in half-open after cooldown")
+	}
+
+	cb.Success()
+	if !cb.Allow() {
+		t.Fatal("should be closed and allowing after success")
 	}
 }

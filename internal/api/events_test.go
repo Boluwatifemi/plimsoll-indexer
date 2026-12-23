@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -50,10 +51,14 @@ func newStreamServer(t *testing.T, hub *events.Hub, heartbeat time.Duration, opt
 }
 
 func openEventStream(t *testing.T, srv *httptest.Server, lastID string) (*http.Response, *bufio.Reader) {
+	return openEventStreamPath(t, srv, "/v1/events", lastID)
+}
+
+func openEventStreamPath(t *testing.T, srv *httptest.Server, path, lastID string) (*http.Response, *bufio.Reader) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +276,60 @@ func TestEventStreamResumesFromLastEventID(t *testing.T) {
 	third := readEventFrame(t, reader)
 	if third.id != eventIDAsset || third.event != "supply_posted" {
 		t.Fatalf("live frame after replay id=%q event=%q", third.id, third.event)
+	}
+}
+
+func TestAssetEventStreamFiltersReplayAndLiveEvents(t *testing.T) {
+	hub := events.NewHub(4)
+	srv, f := newStreamServer(t, hub, time.Hour, nil)
+	otherSAC := contractAddress(t, 2)
+	f.stored = make([]any, 0, replayBatch+2)
+	for i := 0; i <= replayBatch; i++ {
+		id := fmt.Sprintf("%019d-0000000000", int64(3_000_000_000_000_000_000)+int64(i))
+		ev := supplyEvent(id, uint32(99+i))
+		ev.SAC = otherSAC
+		f.stored = append(f.stored, ev)
+	}
+	replayedID := fmt.Sprintf("%019d-0000000000", int64(3_000_000_000_000_000_000)+int64(replayBatch+1))
+	f.stored = append(f.stored, supplyEvent(replayedID, 500))
+
+	resp, reader := openEventStreamPath(t, srv, "/v1/assets/"+sac+"/stream", eventIDOld)
+	defer resp.Body.Close()
+	waitForSubscribers(t, hub, 1)
+	replayed := readEventFrame(t, reader)
+	if replayed.id != replayedID || replayed.event != "supply_posted" {
+		t.Fatalf("first replayed asset event = %+v, want id %s", replayed, replayedID)
+	}
+
+	otherLive := supplyEvent("4000000000000000000-0000000000", 501)
+	otherLive.SAC = otherSAC
+	liveID := "4000000000000000001-0000000000"
+	hub.Publish([]any{
+		otherLive,
+		soroban.AssetListed{
+			Meta: soroban.Meta{ID: liveID, Ledger: 501, ClosedAt: now},
+			SAC:  sac, Code: "PUSD", Issuer: "GISS",
+		},
+	})
+	live := readEventFrame(t, reader)
+	if live.id != liveID || live.event != "asset_listed" {
+		t.Fatalf("live asset event = %+v, want id %s", live, liveID)
+	}
+}
+
+func TestAssetEventStreamRejectsInvalidOrUnlistedSAC(t *testing.T) {
+	srv := server()
+	defer srv.Close()
+	for path, want := range map[string]struct {
+		status int
+		code   string
+	}{
+		"/v1/assets/not-a-sac/stream":              {http.StatusBadRequest, "invalid_sac"},
+		"/v1/assets/" + unlistedSAC(t) + "/stream": {http.StatusNotFound, "asset_not_listed"},
+	} {
+		if body := get(t, srv, path, want.status); body["code"] != want.code {
+			t.Errorf("%s: code = %v, want %s", path, body["code"], want.code)
+		}
 	}
 }
 

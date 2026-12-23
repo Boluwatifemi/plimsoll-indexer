@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -108,5 +109,5 @@ func errorsJoin(errs ...error) error {
 	if len(nonNil) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%v", nonNil)
+	return errors.Join(nonNil...)
 }

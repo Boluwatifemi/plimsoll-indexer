@@ -11,6 +11,11 @@ securitySchemes:
     type: http
     scheme: bearer
     description: One of the configured owner API keys; can create, list and delete its own webhooks.
+  ApiKeyAuth:
+    type: apiKey
+    in: header
+    name: X-Api-Key
+    description: API key created with `plimsoll-indexer keygen`. Required on premium endpoints when API_KEY_AUTH_ENABLED is true.
 headers:
   ETag:
     description: Hash of the response body; send it back in If-None-Match.
@@ -68,6 +73,15 @@ parameters:
     schema:
       type: integer
       minimum: 1
+  Offset:
+    name: offset
+    in: query
+    required: false
+    description: Number of rows to skip
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
 responses:
   InvalidRequest:
     description: Invalid request parameter
@@ -83,6 +97,12 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'
   Unauthorized:
     description: Missing or invalid administrator token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  APIKeyUnauthorized:
+    description: Missing or invalid API key
     content:
       application/json:
         schema:
@@ -169,6 +189,41 @@ schemas:
               type: string
           required: [sac, report_as_of, disputer, hold_until_ledger, opened_ledger, opened_at, tx_hash]
     required: [address, locked, unlock_ledger, as_of_ledger, disputes]
+  AssetBond:
+    type: object
+    properties:
+      sac:
+        type: string
+      min_tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+      total_known_bond_stroops:
+        type: string
+        description: Sum of known reporter stakes, represented as an integer string.
+      unknown_bond_reporters:
+        type: integer
+        description: Reporters whose tracked stake is not known to the indexer.
+      reporters:
+        type: array
+        items:
+          type: object
+          properties:
+            reporter:
+              type: string
+            name:
+              type: [string, "null"]
+            bond_stroops:
+              type: [string, "null"]
+            tier:
+              type: string
+              enum: [transcribed, issuer_signed, auditor_signed]
+            report_count:
+              type: integer
+            last_report_as_of:
+              type: string
+              format: date-time
+          required: [reporter, name, bond_stroops, tier, report_count, last_report_as_of]
+    required: [sac, min_tier, total_known_bond_stroops, unknown_bond_reporters, reporters]
   ReporterAnchor:
     type: [object, "null"]
     description: >
@@ -426,6 +481,48 @@ schemas:
         items:
           $ref: '#/components/schemas/CoveragePoint'
     required: [sac, min_tier, interval, from, to, points]
+  TierHistory:
+    type: object
+    description: Coverage tier changes over time, oldest first.
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      min_tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+        example: "transcribed"
+      changes:
+        type: array
+        items:
+          type: object
+          properties:
+            at:
+              type: string
+              format: date-time
+              description: When the report that caused the change was posted.
+            tier:
+              type: string
+              enum: [transcribed, issuer_signed, auditor_signed]
+            previous_tier:
+              type: [string, "null"]
+              enum: [transcribed, issuer_signed, auditor_signed, null]
+              description: Null for the first qualifying report.
+            reporter:
+              type: string
+            as_of:
+              type: string
+              format: date-time
+            posted_at:
+              type: string
+              format: date-time
+            doc_uri:
+              type: string
+            source:
+              type: string
+              enum: [event, chain]
+          required: [at, tier, previous_tier, reporter, as_of, posted_at, doc_uri, source]
+    required: [sac, min_tier, changes]
   Asset:
     type: object
     properties:
@@ -635,6 +732,78 @@ schemas:
         type: string
         format: date-time
     required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+  ReporterDiversity:
+    type: object
+    description: >
+      Reporter concentration metrics for an asset. Shares are of the asset's
+      reserve reports by count and are floored basis points. An asset with no
+      reports returns zero counts and figures.
+    properties:
+      sac:
+        type: string
+      reporters:
+        type: integer
+      tiers:
+        type: integer
+      report_count:
+        type: integer
+      hhi_bps:
+        type: integer
+        example: 5000
+      top_reporter:
+        type: string
+      top_reporter_bps:
+        type: integer
+      last_event_id:
+        type: string
+        description: The newest report the figures include.
+      computed_ledger:
+        type: integer
+      computed_at:
+        type: string
+        format: date-time
+      diversity:
+        $ref: '#/components/schemas/Diversity'
+    required: [sac, reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+  GovernanceVotes:
+    type: object
+    properties:
+      latest_ledger:
+        type: integer
+        description: The latest ledger the indexer has scanned.
+      votes:
+        type: array
+        items:
+          $ref: '#/components/schemas/GovernanceVote'
+    required: [latest_ledger, votes]
+  GovernanceVote:
+    type: object
+    properties:
+      id:
+        type: string
+      contract:
+        type: string
+      contract_name:
+        type: [string, "null"]
+      action:
+        type: string
+        enum: [upgrade]
+      wasm_hash:
+        type: string
+      proposed_ledger:
+        type: integer
+      proposed_at:
+        type: string
+        format: date-time
+      proposed_tx_hash:
+        type: string
+      executable_at_ledger:
+        type: integer
+      ready:
+        type: boolean
+      ledgers_remaining:
+        type: integer
+    required: [id, contract, contract_name, action, wasm_hash, proposed_ledger, proposed_at, proposed_tx_hash, executable_at_ledger, ready, ledgers_remaining]
   TimeLockedActions:
     type: object
     properties:
@@ -1270,7 +1439,7 @@ schemas:
           invalid_webhook_url, invalid_webhook_id, webhook_not_found,
           webhook_forbidden,
           webhooks_not_configured, unauthorized, internal_error,
-          db_unavailable and progress_unavailable. The router uses
+          rate_limited, db_unavailable and progress_unavailable. The router uses
           not_found, method_not_allowed and internal_error.
         example: asset_not_listed
       message:

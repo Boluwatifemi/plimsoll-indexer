@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -20,6 +22,40 @@ import (
 const maxTomlBytes = 100 * 1024
 
 const maxRedirects = 5
+
+// maxReserveLinkBytes caps an issuer-provided reserve link so a malformed or
+// hostile stellar.toml cannot carry an unbounded URL into storage.
+const maxReserveLinkBytes = 2048
+
+// ValidateReserveLink checks that an issuer's attestation_of_reserve value is
+// an absolute HTTP(S) URL with a host. It intentionally matches the fetch
+// boundary in DocumentFetcher: anything that cannot be fetched under those
+// rules is rejected before the link is stored or fetched.
+func ValidateReserveLink(raw string) error {
+	if raw == "" {
+		return errors.New("reserve link is empty")
+	}
+	if len(raw) > maxReserveLinkBytes {
+		return fmt.Errorf("reserve link exceeds %d bytes", maxReserveLinkBytes)
+	}
+	if strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, " \t\r\n") {
+		return errors.New("reserve link contains whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("reserve link is not a valid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("reserve link scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("reserve link must include a host")
+	}
+	if u.User != nil {
+		return errors.New("reserve link must not include credentials")
+	}
+	return nil
+}
 
 // Currency is the subset of a [[CURRENCIES]] entry Plimsoll shows.
 type Currency struct {
@@ -144,6 +180,11 @@ func Parse(domain string, body []byte, code, issuer string) (Info, error) {
 		// asset's attestation_of_reserve to another. This also has to agree
 		// with the SDK's findCurrency, which compares exactly.
 		if c.Code == code && c.Issuer == issuer {
+			if c.AttestationOfReserve != "" {
+				if err := ValidateReserveLink(c.AttestationOfReserve); err != nil {
+					return info, fmt.Errorf("stellar.toml currency %q: invalid attestation_of_reserve: %w", c.Code, err)
+				}
+			}
 			info.Currency = &c
 			break
 		}
