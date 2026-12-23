@@ -40,10 +40,8 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/stellartoml"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/telemetry"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/webhook"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/worker"
-	"go.opentelemetry.io/otel"
 )
 
 func main() {
@@ -84,10 +82,95 @@ func main() {
 	})
 	build := buildinfo.Get()
 	loggers.base.Info("starting plimsoll-indexer", "version", build.Version, "commit", build.Commit, "go", build.Go)
-	if err := run(cfg, build, loggers); err != nil {
-		loggers.base.Error("indexer stopped", "err", err)
-		os.Exit(1)
+	if cfg.MultiNetwork {
+		if err := runMultiNetwork(cfg, build, loggers); err != nil {
+			loggers.base.Error("multi-network indexer stopped", "err", err)
+			os.Exit(1)
+		}
+	} else {
+		if err := run(cfg, build, loggers); err != nil {
+			loggers.base.Error("indexer stopped", "err", err)
+			os.Exit(1)
+		}
 	}
+}
+
+func runMultiNetwork(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
+	log := loggers.base
+	log.Info("starting multi-network indexer", "version", build.Version)
+
+	testnetCfg := cfg
+	testnetCfg.RPCURL = cfg.TestnetRPCURL
+	testnetCfg.RPCURLs = []string{cfg.TestnetRPCURL}
+	testnetCfg.NetworkPassphrase = cfg.TestnetPassphrase
+	if cfg.TestnetCoverageID != "" {
+		testnetCfg.CoverageLedgerID = cfg.TestnetCoverageID
+	}
+	if cfg.TestnetRegistryID != "" {
+		testnetCfg.ReporterRegistryID = cfg.TestnetRegistryID
+	}
+
+	mainnetCfg := cfg
+	mainnetCfg.RPCURL = cfg.MainnetRPCURL
+	mainnetCfg.RPCURLs = []string{cfg.MainnetRPCURL}
+	mainnetCfg.NetworkPassphrase = cfg.MainnetPassphrase
+	if cfg.MainnetCoverageID != "" {
+		mainnetCfg.CoverageLedgerID = cfg.MainnetCoverageID
+	}
+	if cfg.MainnetRegistryID != "" {
+		mainnetCfg.ReporterRegistryID = cfg.MainnetRegistryID
+	}
+
+	var wg sync.WaitGroup
+	errChan := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		testnetLoggers := &componentLoggers{
+			base:        loggers.base.With("network", "testnet"),
+			api:         loggers.api.With("network", "testnet"),
+			worker:      loggers.worker.With("network", "testnet"),
+			ingest:      loggers.ingest.With("network", "testnet"),
+			baseLevel:   loggers.baseLevel,
+			workerLevel: loggers.workerLevel,
+			apiLevel:    loggers.apiLevel,
+			ingestLevel: loggers.ingestLevel,
+		}
+		if err := run(testnetCfg, build, testnetLoggers); err != nil && !errors.Is(err, context.Canceled) {
+			errChan <- fmt.Errorf("testnet: %w", err)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mainnetLoggers := &componentLoggers{
+			base:        loggers.base.With("network", "mainnet"),
+			api:         loggers.api.With("network", "mainnet"),
+			worker:      loggers.worker.With("network", "mainnet"),
+			ingest:      loggers.ingest.With("network", "mainnet"),
+			baseLevel:   loggers.baseLevel,
+			workerLevel: loggers.workerLevel,
+			apiLevel:    loggers.apiLevel,
+			ingestLevel: loggers.ingestLevel,
+		}
+		if err := run(mainnetCfg, build, mainnetLoggers); err != nil && !errors.Is(err, context.Canceled) {
+			errChan <- fmt.Errorf("mainnet: %w", err)
+		}
+	}()
+
+	wg.Wait()
+	close(errChan)
+
+	var errs []error
+	for err := range errChan {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) error {
@@ -95,22 +178,6 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	jobs := &jobGroup{}
-
-	if telemetry.TracesConfigured() {
-		traceProvider, err := telemetry.NewTraceProvider(ctx)
-		if err != nil {
-			return fmt.Errorf("configure OpenTelemetry tracing: %w", err)
-		}
-		otel.SetTracerProvider(traceProvider)
-		defer func() {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-			defer cancel()
-			if err := traceProvider.Shutdown(shutdownCtx); err != nil {
-				log.Error("shut down OpenTelemetry tracing", "err", err)
-			}
-		}()
-		log.Info("OpenTelemetry tracing enabled")
-	}
 
 	stopReload := watchLogLevelReload(ctx, loggers, config.LoadLogLevels)
 	defer stopReload()
@@ -249,19 +316,12 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		RPCs:                   rpcClients,
 		RPCURLs:                cfg.RPCURLs,
 		Store:                  db,
-		SupplyDropDispatcher:   webhookDispatcher,
 		ContractIDs:            []string{cfg.CoverageLedgerID, cfg.ReporterRegistryID},
 		StartLedger:            cfg.StartLedger,
 		Workers:                cfg.IngestWorkers,
 		ReporterStaleThreshold: cfg.ReporterStaleThreshold,
 		Events:                 cfg.EventFilter,
 		Log:                    ingestLog,
-	}
-	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
-		ingester.SupplyDropNotifier = &worker.CoverageDropNotifier{
-			SlackURL:   cfg.SlackWebhookURL,
-			DiscordURL: cfg.DiscordWebhookURL,
-		}
 	}
 	if observations != nil {
 		ingester.Metrics = observations
@@ -314,25 +374,6 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	} else {
 		reconcileLog.Info("periodic reconciliation disabled (RECONCILE_INTERVAL=0)")
 	}
-
-	gapLog := loggers.worker.With("job", "coverage-gap")
-	coverageGapMonitor := &worker.CoverageGapMonitor{
-		Store:     db,
-		RPC:       rpc,
-		Threshold: cfg.CoverageGapLedgers,
-		Log:       gapLog,
-	}
-	if cfg.SlackWebhookURL != "" || cfg.DiscordWebhookURL != "" {
-		coverageGapMonitor.Notifier = &worker.CoverageDropNotifier{
-			SlackURL:   cfg.SlackWebhookURL,
-			DiscordURL: cfg.DiscordWebhookURL,
-		}
-	}
-	gapLog.Info("coverage gap detection enabled", "threshold_ledgers", cfg.CoverageGapLedgers)
-	if err := coverageGapMonitor.Run(ctx); err != nil {
-		gapLog.Error("initial coverage gap check failed", "err", err)
-	}
-	jobs.startEvery(ctx, "coverage-gap", cfg.IngestInterval, gapLog, coverageGapMonitor.Run)
 
 	// Records which code each contract runs, so stored events carry the
 	// version that emitted them (#283). Reads the chain only for a contract
@@ -463,8 +504,7 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	var graphqlHandler http.Handler
 	if cfg.GraphQLEnabled {
-		graphqlHandler = graphql.NewHandlerWithEvents(db, cfg.IsProduction(), hub,
-			loggers.api.With("component", "graphql"), cfg.CORSOrigins)
+		graphqlHandler = graphql.NewHandler(db, cfg.IsProduction())
 		log.Info("graphql enabled", "introspection", !cfg.IsProduction())
 	} else {
 		log.Info("graphql disabled (ENABLE_GRAPHQL not set)")
