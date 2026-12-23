@@ -225,6 +225,81 @@ func TestPoolConfigRejectsBadURL(t *testing.T) {
 	}
 }
 
+func TestPoolConfigAppliesTuning(t *testing.T) {
+	cfg, err := poolConfigWithOptions("postgres://plimsoll@localhost:54329/plimsoll?sslmode=disable", "", OpenOptions{
+		MaxConns:        20,
+		MaxConnIdleTime: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("poolConfigWithOptions: %v", err)
+	}
+	if cfg.MaxConns != 20 {
+		t.Errorf("MaxConns = %d, want 20", cfg.MaxConns)
+	}
+	if cfg.MaxConnIdleTime != 5*time.Minute {
+		t.Errorf("MaxConnIdleTime = %v, want 5m", cfg.MaxConnIdleTime)
+	}
+}
+
+func TestProcessedEventsSkipAlreadyApplied(t *testing.T) {
+	s, url := openStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	events := []any{
+		soroban.AssetListed{Meta: eventMeta("ev-dedup-asset", 10, base), SAC: testSAC, Code: "PUSD", Issuer: "GISS"},
+		soroban.SupplyPosted{
+			Meta: eventMeta("ev-dedup-supply", 11, base.Add(time.Minute)), SAC: testSAC,
+			Amount: big.NewInt(1_000_000), AtLedger: 9, BreakdownHash: "hash-dedup", Poster: "GPOST",
+		},
+	}
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 11, nil, events); err != nil {
+		t.Fatal(err)
+	}
+	if counts := tableCounts(t, url, "processed_events"); counts["processed_events"] != 2 {
+		t.Fatalf("processed_events has %d rows, want 2", counts["processed_events"])
+	}
+	processed, err := s.IsEventProcessed(ctx, "ev-dedup-supply")
+	if err != nil || !processed {
+		t.Fatalf("IsEventProcessed = %v, %v; want true", processed, err)
+	}
+
+	// Remove a typed row and replay the same page. A processed event is skipped
+	// before its table is touched, so the row does not come back.
+	conn := testPool(t, url)
+	if _, err := conn.Exec(ctx, `DELETE FROM supply_snapshots WHERE event_id = 'ev-dedup-supply'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyEvents(ctx, "plimsoll-events", "c1", 11, nil, events); err != nil {
+		t.Fatal(err)
+	}
+	if counts := tableCounts(t, url, "processed_events", "supply_snapshots"); counts["processed_events"] != 2 || counts["supply_snapshots"] != 0 {
+		t.Fatalf("after replay = %v, want 2 processed and no restored snapshot", counts)
+	}
+}
+
+func TestOpenWithOptionsCanSkipMigrations(t *testing.T) {
+	url := newDatabase(t)
+	ctx := context.Background()
+	s, err := OpenWithOptions(ctx, url, "", OpenOptions{SkipMigrations: true})
+	if err != nil {
+		t.Fatalf("open without migrations: %v", err)
+	}
+	if tableExists(t, s.pool, "schema_migrations") {
+		s.Close()
+		t.Fatal("SkipMigrations created schema_migrations")
+	}
+	s.Close()
+
+	s, err = Open(ctx, url)
+	if err != nil {
+		t.Fatalf("open with migrations: %v", err)
+	}
+	defer s.Close()
+	if !tableExists(t, s.pool, "schema_migrations") {
+		t.Fatal("Open did not apply migrations on startup")
+	}
+}
+
 func TestListIssuersPageOrdersByAssetCount(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()

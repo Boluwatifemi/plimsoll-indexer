@@ -60,7 +60,18 @@ type Config struct {
 	// fills it from the backend secret named by DatabasePasswordName.
 	DatabasePassword     string
 	DatabasePasswordName string
-	Port                 string
+	// DatabasePoolMaxConns is the maximum number of connections in the pool.
+	// Zero keeps the pgx default, max(4, NumCPU).
+	DatabasePoolMaxConns int32
+	// DatabasePoolMaxConnIdleTime is how long a connection may sit idle before
+	// the pool closes it. Zero keeps the pgxpool default (30m).
+	DatabasePoolMaxConnIdleTime time.Duration
+	// DatabaseAutoMigrate applies pending schema migrations when the service
+	// starts. Disable it when migrations are applied by a separate step.
+	DatabaseAutoMigrate bool
+	// APIKeyAuthEnabled protects the premium endpoints with an X-Api-Key header.
+	APIKeyAuthEnabled bool
+	Port              string
 	// GRPCPort is the port the gRPC read API listens on. "0" disables it.
 	GRPCPort string
 	// RPCURL is the primary Soroban RPC endpoint, RPCURLs[0].
@@ -500,6 +511,24 @@ func Validate() (Config, Report) {
 		c.RetentionDays = retention
 	}
 
+	poolMaxValue := envOr("DATABASE_POOL_MAX_CONNS", "0")
+	i = rep.add("DATABASE_POOL_MAX_CONNS", "non-negative integer; 0 uses the pool default", poolMaxValue, false, false)
+	poolMax, err := strconv.ParseInt(poolMaxValue, 10, 32)
+	if err != nil || poolMax < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_POOL_MAX_CONNS %q is not a non-negative integer", poolMaxValue))
+	} else {
+		c.DatabasePoolMaxConns = int32(poolMax)
+	}
+
+	idleValue := envOr("DATABASE_POOL_MAX_CONN_IDLE_TIME", "30m")
+	i = rep.add("DATABASE_POOL_MAX_CONN_IDLE_TIME", "duration; 0 keeps the pool default", idleValue, false, false)
+	idle, err := time.ParseDuration(idleValue)
+	if err != nil || idle < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_POOL_MAX_CONN_IDLE_TIME %q is not a non-negative duration (e.g. 30m, 1h)", idleValue))
+	} else {
+		c.DatabasePoolMaxConnIdleTime = idle
+	}
+
 	bools := []struct {
 		name string
 		def  bool
@@ -508,6 +537,8 @@ func Validate() (Config, Report) {
 		{"DECIMAL_CHECK_ENABLED", true, &c.DecimalCheckEnabled},
 		{"METRICS_ENABLED", false, &c.MetricsEnabled},
 		{"ENABLE_GRAPHQL", false, &c.GraphQLEnabled},
+		{"DATABASE_AUTO_MIGRATE", true, &c.DatabaseAutoMigrate},
+		{"API_KEY_AUTH_ENABLED", false, &c.APIKeyAuthEnabled},
 	}
 	for _, f := range bools {
 		value := envOr(f.name, strconv.FormatBool(f.def))

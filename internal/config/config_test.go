@@ -83,6 +83,8 @@ func setBase(t *testing.T) {
 		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET",
 		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
+		"DATABASE_POOL_MAX_CONNS", "DATABASE_POOL_MAX_CONN_IDLE_TIME", "DATABASE_AUTO_MIGRATE",
+		"API_KEY_AUTH_ENABLED",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
 		"COVERAGE_GAP_LEDGERS",
 		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
@@ -1303,5 +1305,60 @@ func TestEventFilterConfiguration(t *testing.T) {
 	t.Setenv("INGEST_EVENT_TYPES", "nonsense")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "INGEST_EVENT_TYPES") {
 		t.Fatalf("unknown type: err = %v", err)
+	}
+}
+
+func TestDatabasePoolAndMigrationConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabasePoolMaxConns != 0 || got.DatabasePoolMaxConnIdleTime != 30*time.Minute || !got.DatabaseAutoMigrate {
+		t.Fatalf("defaults = max_conns %d, idle %v, auto_migrate %v", got.DatabasePoolMaxConns, got.DatabasePoolMaxConnIdleTime, got.DatabaseAutoMigrate)
+	}
+
+	t.Setenv("DATABASE_POOL_MAX_CONNS", "20")
+	t.Setenv("DATABASE_POOL_MAX_CONN_IDLE_TIME", "5m")
+	t.Setenv("DATABASE_AUTO_MIGRATE", "false")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabasePoolMaxConns != 20 || got.DatabasePoolMaxConnIdleTime != 5*time.Minute || got.DatabaseAutoMigrate {
+		t.Fatalf("configured = max_conns %d, idle %v, auto_migrate %v", got.DatabasePoolMaxConns, got.DatabasePoolMaxConnIdleTime, got.DatabaseAutoMigrate)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_POOL_MAX_CONNS":          "-1",
+		"DATABASE_POOL_MAX_CONN_IDLE_TIME": "-5m",
+		"DATABASE_AUTO_MIGRATE":            "maybe",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
+func TestAPIKeyAuthEnabledConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.APIKeyAuthEnabled {
+		t.Fatal("APIKeyAuthEnabled = true by default, want false")
+	}
+	t.Setenv("API_KEY_AUTH_ENABLED", "true")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.APIKeyAuthEnabled {
+		t.Fatal("APIKeyAuthEnabled = false with API_KEY_AUTH_ENABLED=true")
 	}
 }

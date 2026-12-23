@@ -370,6 +370,8 @@ paths:
         request order. Addresses that are not listed are returned in not_listed
         instead of failing the request, and repeated addresses are answered once.
       operationId: batchGetAssets
+      security:
+        - ApiKeyAuth: []
       parameters:
         - name: min_tier
           in: query
@@ -413,10 +415,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
   /v1/assets/batch-covered:
     post:
       summary: Get coverage status for multiple assets
       operationId: batchAssetCoverage
+      security:
+        - ApiKeyAuth: []
       requestBody:
         required: true
         content:
@@ -455,6 +461,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
   /v1/assets/{sac}:
     get:
       summary: Get details, latest supply, reports, and coverage for a specific asset
@@ -633,6 +641,8 @@ paths:
     get:
       summary: Export complete reserve report history for an asset
       operationId: exportReportHistory
+      security:
+        - ApiKeyAuth: []
       parameters:
         - $ref: '#/components/parameters/SAC'
         - name: from
@@ -670,6 +680,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '404':
           description: Asset not found
           content:
@@ -972,6 +984,8 @@ paths:
         address; revoked reporters are included with registered false. diversity is
         the asset's concentration metric, recomputed with every report.
       operationId: getTierBreakdown
+      security:
+        - ApiKeyAuth: []
       parameters:
         - $ref: '#/components/parameters/SAC'
         - $ref: '#/components/parameters/MinTier'
@@ -984,6 +998,8 @@ paths:
                 $ref: '#/components/schemas/TierBreakdown'
         '400':
           $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '404':
           $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/reporters/diversity:
@@ -1020,6 +1036,8 @@ paths:
         left out of total_stake. Informational: the contract's coverage figure is not
         weighted by stake.
       operationId: getCredibilityWeights
+      security:
+        - ApiKeyAuth: []
       parameters:
         - $ref: '#/components/parameters/SAC'
         - $ref: '#/components/parameters/MinTier'
@@ -1032,6 +1050,8 @@ paths:
                 $ref: '#/components/schemas/CredibilityWeights'
         '400':
           $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '404':
           $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/bond:
@@ -1062,6 +1082,8 @@ paths:
     get:
       summary: Get indexed vault metadata for an asset
       operationId: getAssetVault
+      security:
+        - ApiKeyAuth: []
       parameters:
         - $ref: '#/components/parameters/SAC'
       responses:
@@ -1077,6 +1099,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '404':
           description: No vault indexed for the asset
           content:
@@ -1087,6 +1111,8 @@ paths:
     get:
       summary: Get the coverage audit trail for an asset
       operationId: getAssetAudit
+      security:
+        - ApiKeyAuth: []
       description: >-
         Returns indexed asset listing, supply-posted, and report-posted events
         ordered by ledger and event ID ascending. Retractions, disputes,
@@ -1130,6 +1156,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '404':
           description: Asset not found
           content:
@@ -1347,6 +1375,8 @@ paths:
         Counts across the indexed set. The response is cached in memory for up
         to 60 seconds, so values may lag the database by that much.
       operationId: getStats
+      security:
+        - ApiKeyAuth: []
       responses:
         '200':
           description: Aggregate statistics
@@ -1354,6 +1384,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Stats'
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '500':
           description: Statistics could not be read
           content:
@@ -1831,6 +1863,8 @@ paths:
     get:
       summary: Stream ingested contract events as server-sent events
       operationId: streamEvents
+      security:
+        - ApiKeyAuth: []
       description: |
         Emits asset_listed, supply_posted and reserve_posted frames as
         they commit during ingestion, so a client does not have to poll. Each
@@ -1856,6 +1890,8 @@ paths:
             text/event-stream:
               schema:
                 type: string
+        '401':
+          $ref: '#/components/responses/APIKeyUnauthorized'
         '503':
           description: Streaming is not configured, or the subscriber cap is reached
           content:
@@ -2227,6 +2263,11 @@ components:
       type: http
       scheme: bearer
       description: One of the configured owner API keys; can create, list and delete its own webhooks.
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: API key created with `plimsoll-indexer keygen`. Required on premium endpoints when API_KEY_AUTH_ENABLED is true.
   headers:
     ETag:
       description: Hash of the response body; send it back in If-None-Match.
@@ -2308,6 +2349,12 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
     Unauthorized:
       description: Missing or invalid administrator token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    APIKeyUnauthorized:
+      description: Missing or invalid API key
       content:
         application/json:
           schema:
