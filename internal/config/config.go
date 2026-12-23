@@ -638,7 +638,7 @@ func (c *Config) loadDurations(rep *Report) {
 	}{
 		{name: "INGEST_INTERVAL", def: "10s", dst: &c.IngestInterval, external: true},
 		{name: "POST_INTERVAL", def: "15m", dst: &c.PostInterval, external: true},
-		{name: "RECONCILE_INTERVAL", def: "15m", dst: &c.ReconcileInterval, external: true},
+		{name: "RECONCILE_INTERVAL", def: "15m", dst: &c.ReconcileInterval, external: true, zeroDisables: true},
 		{name: "REPOST_AFTER", def: "6h", dst: &c.RepostAfter},
 		{name: "TOML_INTERVAL", def: "6h", dst: &c.TomlInterval, external: true},
 		{name: "WEBHOOK_INTERVAL", def: "1m", dst: &c.WebhookInterval},
@@ -660,6 +660,9 @@ func (c *Config) loadDurations(rep *Report) {
 		case !d.zeroDisables && v <= 0:
 			// time.NewTicker panics on these.
 			rep.fail(i, fmt.Errorf("%s must be positive, got %s", d.name, v))
+		case d.zeroDisables && v == 0:
+			// Zero turns the check off and bypasses the external floor.
+			*d.dst = 0
 		case d.external && v < minInterval:
 			rep.fail(i, fmt.Errorf("%s must be at least %s, got %s", d.name, minInterval, v))
 		default:

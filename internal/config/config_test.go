@@ -525,6 +525,28 @@ func TestReporterStaleThresholdConfiguration(t *testing.T) {
 	}
 }
 
+func TestReconcileIntervalCanBeDisabled(t *testing.T) {
+	setBase(t)
+	t.Setenv("RECONCILE_INTERVAL", "0")
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with RECONCILE_INTERVAL=0: %v", err)
+	}
+	if got.ReconcileInterval != 0 {
+		t.Fatalf("ReconcileInterval = %v, want 0", got.ReconcileInterval)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "-1m")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative RECONCILE_INTERVAL error = %v", err)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "500ms")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+		t.Fatalf("short RECONCILE_INTERVAL error = %v", err)
+	}
+}
+
 // TestLoadCORSParsing checks that CORS_ORIGINS is split on commas and trimmed.
 func TestLoadCORSParsing(t *testing.T) {
 	cases := []struct {

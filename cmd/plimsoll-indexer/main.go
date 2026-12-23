@@ -267,20 +267,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Repairs what an ingestion gap lost by reading contract state back.
 	// Reading is simulation, so this needs no key and runs even on an instance
-	// that cannot sign.
+	// that cannot sign. RECONCILE_INTERVAL=0 turns periodic reconciliation off.
 	reconcileLog := loggers.worker.With("job", "reconcile")
-	reconciler := &worker.Reconciler{
-		Invoker:            &soroban.Reader{RPC: rpc},
-		Store:              db,
-		LedgerID:           cfg.CoverageLedgerID,
-		ReporterRegistryID: cfg.ReporterRegistryID,
-		Events:             cfg.EventFilter,
-		Log:                reconcileLog,
+	if cfg.ReconcileInterval > 0 {
+		reconciler := &worker.Reconciler{
+			Invoker:            &soroban.Reader{RPC: rpc},
+			Store:              db,
+			LedgerID:           cfg.CoverageLedgerID,
+			ReporterRegistryID: cfg.ReporterRegistryID,
+			Events:             cfg.EventFilter,
+			Log:                reconcileLog,
+		}
+		if err := reconciler.Run(ctx); err != nil {
+			reconcileLog.Error("initial reconcile failed", "err", err)
+		}
+		jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+		reconcileLog.Info("periodic reconciliation enabled", "interval", cfg.ReconcileInterval)
+	} else {
+		reconcileLog.Info("periodic reconciliation disabled (RECONCILE_INTERVAL=0)")
 	}
-	if err := reconciler.Run(ctx); err != nil {
-		reconcileLog.Error("initial reconcile failed", "err", err)
-	}
-	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
 
 	gapLog := loggers.worker.With("job", "coverage-gap")
 	coverageGapMonitor := &worker.CoverageGapMonitor{
@@ -314,7 +319,9 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	if err := contractCode.Run(ctx); err != nil {
 		codeLog.Error("initial contract code read failed", "err", err)
 	}
-	jobs.startEvery(ctx, "contract_code", cfg.ReconcileInterval, codeLog, contractCode.Run)
+	if cfg.ReconcileInterval > 0 {
+		jobs.startEvery(ctx, "contract_code", cfg.ReconcileInterval, codeLog, contractCode.Run)
+	}
 
 	tomlLog := loggers.worker.With("job", "toml")
 	tomlSync := &worker.TomlSync{
