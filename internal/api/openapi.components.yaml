@@ -11,6 +11,11 @@ securitySchemes:
     type: http
     scheme: bearer
     description: One of the configured owner API keys; can create, list and delete its own webhooks.
+  ApiKeyAuth:
+    type: apiKey
+    in: header
+    name: X-Api-Key
+    description: API key created with `plimsoll-indexer keygen`. Required on premium endpoints when API_KEY_AUTH_ENABLED is true.
 headers:
   ETag:
     description: Hash of the response body; send it back in If-None-Match.
@@ -92,6 +97,12 @@ responses:
           $ref: '#/components/schemas/ErrorResponse'
   Unauthorized:
     description: Missing or invalid administrator token
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  APIKeyUnauthorized:
+    description: Missing or invalid API key
     content:
       application/json:
         schema:

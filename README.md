@@ -236,6 +236,18 @@ on `message`. See `ErrorResponse` in
 Webhook registration and signature verification are covered in the
 [webhook guide](docs/webhooks.md).
 
+### API key authentication for premium endpoints
+
+Set `API_KEY_AUTH_ENABLED=true` to require an API key on the premium endpoints:
+`GET /v1/stats`, `GET /v1/events`, `POST /v1/assets/batch`,
+`POST /v1/assets/batch-covered`, `GET /v1/assets/{sac}/reports/export.csv`,
+`GET /v1/assets/{sac}/tier-breakdown`,
+`GET /v1/assets/{sac}/credibility-weights`, `GET /v1/assets/{sac}/vault` and
+`GET /v1/assets/{sac}/audit`. Clients send the key in the `X-Api-Key` header.
+Create a key with `plimsoll-indexer keygen` against `DATABASE_URL`; only a bcrypt
+hash is stored in `api_keys`. Missing or invalid keys receive `401
+unauthorized`. Public endpoints stay unauthenticated.
+
 Breaking API changes (a removed field, a renamed endpoint, a newly required
 parameter) are recorded by hand in
 [internal/changelog/CHANGELOG.yaml](internal/changelog/CHANGELOG.yaml) and served

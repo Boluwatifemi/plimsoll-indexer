@@ -59,6 +59,8 @@ INSERT INTO issuer_toml_snapshots (issuer, home_domain, sha256_hash, checked_at)
     ('GISSUER', 'issuer.example', 'toml-1', '2026-10-01T00:00:00Z'), ('GISSUER', 'issuer.example', 'toml-2', '2026-10-02T00:00:00Z');
 INSERT INTO attestation_documents (sac, url, hash, first_seen_at, last_seen_at) VALUES ('CSAC1', 'https://issuer.example/reserves.pdf', 'att-1', '2026-10-01T00:00:00Z', '2026-10-02T00:00:00Z');
 
+INSERT INTO processed_events (event_id, event_type, ledger) VALUES
+    ('seed-event-1', 'asset_listed', 100);
 INSERT INTO api_keys (key_hash) VALUES ('key-hash');
 INSERT INTO webhooks (url, secret_hash, secret_ciphertext, owner_key_hash) VALUES ('https://receiver.example/a', 'secret-hash', '\x00', 'key-hash');
 INSERT INTO webhook_deliveries (webhook_id, event, delivery_latency_ms, attempted_at) SELECT id, 'issuer_toml_changed', 12, '2026-10-02T00:00:00Z' FROM webhooks;

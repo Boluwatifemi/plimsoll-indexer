@@ -52,6 +52,10 @@ documented below and prints a table of variable, expected type, current value
 | `SECRETS_PROVIDER` | `env` | `env`, `ssm` (AWS Systems Manager Parameter Store) or `gcp` (GCP Secret Manager). |
 | `SUPPLY_POSTER_SECRET_NAME` | empty | SSM parameter or GCP secret holding the poster secret. Empty keeps `SUPPLY_POSTER_SECRET`. |
 | `DATABASE_PASSWORD_SECRET_NAME` | empty | SSM parameter or GCP secret holding the database password. Empty keeps the password in `DATABASE_URL`. |
+| `DATABASE_POOL_MAX_CONNS` | `0` | Maximum Postgres connections in the pool. `0` keeps the pgx default (max(4, NumCPU)). |
+| `DATABASE_POOL_MAX_CONN_IDLE_TIME` | `30m` | How long a pooled connection may sit idle before it is closed. `0` keeps the pgx default (30m). |
+| `DATABASE_AUTO_MIGRATE` | `true` | Apply pending schema migrations on startup. Set `false` when migrations run as a separate step. |
+| `API_KEY_AUTH_ENABLED` | `false` | Require `X-Api-Key` on premium endpoints (stats, batch, export, analytics, vault, audit and `/v1/events`). Create keys with `plimsoll-indexer keygen`. |
 | `REPORTER_STALE_THRESHOLD` | `720h` | Warn once per ingest cycle when an active reporter's newest report `as_of` is older than this duration. `0` disables the check. |
 | `SUPPLY_POSTER_SECRET` | empty | Empty runs read-only. Never log or share it. |
 | `WEBHOOK_ADMIN_TOKEN` | empty | Enables authenticated webhook management when set with `WEBHOOK_ENCRYPTION_KEY`. |

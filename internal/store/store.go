@@ -120,17 +120,38 @@ type AuditEvent struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// OpenOptions tunes the connection pool and startup migrations.
+// The zero value keeps the driver's pool defaults and applies pending
+// migrations, which is what the service does on startup.
+type OpenOptions struct {
+	// MaxConns caps the pool size. Zero keeps pgxpool's default, max(4, NumCPU).
+	MaxConns int32
+	// MaxConnIdleTime closes a connection after it has been idle this long.
+	// Zero keeps pgxpool's default (30m). Use a negative duration to disable
+	// idle reclamation.
+	MaxConnIdleTime time.Duration
+	// SkipMigrations leaves the schema untouched instead of applying pending
+	// migrations before returning the store.
+	SkipMigrations bool
+}
+
 // Open connects to the database and brings its schema up to date by applying
 // any pending migrations (see migrate.go).
 func Open(ctx context.Context, url string) (*Store, error) {
-	return OpenWithPassword(ctx, url, "")
+	return OpenWithOptions(ctx, url, "", OpenOptions{})
 }
 
 // OpenWithPassword is Open with the connection password replaced by password
 // when it is non-empty. It is how a database password fetched from a secrets
 // backend is used without writing it into DATABASE_URL.
 func OpenWithPassword(ctx context.Context, url, password string) (*Store, error) {
-	cfg, err := poolConfig(url, password)
+	return OpenWithOptions(ctx, url, password, OpenOptions{})
+}
+
+// OpenWithOptions connects with a tuned pool and applies pending migrations
+// unless opts.SkipMigrations is set.
+func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions) (*Store, error) {
+	cfg, err := poolConfigWithOptions(url, password, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -142,9 +163,11 @@ func OpenWithPassword(ctx context.Context, url, password string) (*Store, error)
 		pool.Close()
 		return nil, fmt.Errorf("ping: %w", err)
 	}
-	if err := migrate(ctx, pool, migrationsFS()); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("migrate schema: %w", err)
+	if !opts.SkipMigrations {
+		if err := migrate(ctx, pool, migrationsFS()); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("migrate schema: %w", err)
+		}
 	}
 	return &Store{pool: pool}, nil
 }
@@ -152,6 +175,10 @@ func OpenWithPassword(ctx context.Context, url, password string) (*Store, error)
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
 // any, before the pool connects.
 func poolConfig(url, password string) (*pgxpool.Config, error) {
+	return poolConfigWithOptions(url, password, OpenOptions{})
+}
+
+func poolConfigWithOptions(url, password string, opts OpenOptions) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -161,6 +188,12 @@ func poolConfig(url, password string) (*pgxpool.Config, error) {
 	}
 	// Timestamps leave the API in UTC regardless of the server's zone.
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = opts.MaxConns
+	}
+	if opts.MaxConnIdleTime > 0 {
+		cfg.MaxConnIdleTime = opts.MaxConnIdleTime
+	}
 	return cfg, nil
 }
 
@@ -255,8 +288,27 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	}
 	// Only events this transaction actually wrote are published: a replayed
 	// page after a reconnect must not re-send events subscribers already saw.
+	// processed_events turns a replayed page into a no-op before the typed
+	// tables are touched, so a restart from an older cursor skips work too.
 	written := make([]any, 0, len(events))
+	applied := 0
 	for _, ev := range events {
+		fresh, err := markEventProcessed(ctx, tx, ev)
+		if err != nil {
+			return err
+		}
+		if !fresh {
+			// A decoder upgrade can add a field to an already-processed event
+			// (the reserve proof hash). Filling it in is a single UPDATE and
+			// keeps the rest of the duplicate event skipped.
+			if e, ok := ev.(soroban.ReservePosted); ok {
+				if err := saveProofHash(ctx, tx, e); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		applied++
 		inserted, err := applyEvent(ctx, tx, ev)
 		if err != nil {
 			return err
@@ -296,7 +348,7 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	if err != nil {
 		return fmt.Errorf("save cursor: %w", err)
 	}
-	if len(events) > 0 {
+	if applied > 0 {
 		if err := refreshLatestCoverage(ctx, tx); err != nil {
 			return err
 		}
@@ -311,6 +363,43 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 		s.Publisher.Publish(written)
 	}
 	return nil
+}
+
+// markEventProcessed records ev in processed_events and reports whether it was
+// new. A duplicate event is skipped before applyEvent runs.
+func markEventProcessed(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
+	m, ok := ev.(soroban.WithMeta)
+	if !ok {
+		return true, nil
+	}
+	meta := m.EventMeta()
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO processed_events (event_id, event_type, ledger)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (event_id) DO NOTHING`,
+		meta.ID, eventType(ev), int64(meta.Ledger))
+	if err != nil {
+		return false, fmt.Errorf("mark event %s processed: %w", meta.ID, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// eventType is the event struct name, such as supply_posted, for diagnostics.
+func eventType(ev any) string {
+	name := fmt.Sprintf("%T", ev)
+	name = strings.TrimPrefix(name, "soroban.")
+	return name
+}
+
+// IsEventProcessed reports whether ingestion has already applied the event.
+func (s *Store) IsEventProcessed(ctx context.Context, eventID string) (bool, error) {
+	var ok bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)`, eventID,
+	).Scan(&ok); err != nil {
+		return false, fmt.Errorf("check processed event %s: %w", eventID, err)
+	}
+	return ok, nil
 }
 
 func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {

@@ -127,11 +127,22 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		log.Info("secrets loaded", "provider", cfg.SecretsProvider)
 	}
 
-	db, err := store.OpenWithPassword(ctx, cfg.DatabaseURL, cfg.DatabasePassword)
+	db, err := store.OpenWithOptions(ctx, cfg.DatabaseURL, cfg.DatabasePassword, store.OpenOptions{
+		MaxConns:        cfg.DatabasePoolMaxConns,
+		MaxConnIdleTime: cfg.DatabasePoolMaxConnIdleTime,
+		SkipMigrations:  !cfg.DatabaseAutoMigrate,
+	})
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	if cfg.DatabaseAutoMigrate {
+		log.Info("database migrations applied",
+			"pool_max_conns", cfg.DatabasePoolMaxConns,
+			"pool_idle_timeout", cfg.DatabasePoolMaxConnIdleTime.String())
+	} else {
+		log.Warn("automatic database migrations disabled (DATABASE_AUTO_MIGRATE=false)")
+	}
 
 	// The Redis cache is optional: if it cannot be reached at start-up, keep
 	// serving from Postgres rather than failing the process.
@@ -484,6 +495,8 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		WebhookAdminToken:    cfg.WebhookAdminToken,
 		WebhookAPIKeys:       cfg.WebhookAPIKeys,
 		WebhookCodec:         webhookCodec,
+		APIKeyAuthEnabled:    cfg.APIKeyAuthEnabled,
+		APIKeyValidator:      db,
 		CoverageWebhooks:     db,
 		WebhookSigningSecret: cfg.WebhookSigningSecret,
 		ReporterSuspensions:  db,

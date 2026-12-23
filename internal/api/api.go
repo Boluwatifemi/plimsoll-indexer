@@ -160,6 +160,12 @@ type Server struct {
 		SuspendReporter(context.Context, string, time.Time) error
 	}
 
+	// APIKeyAuthEnabled protects premium routes with the X-Api-Key header.
+	// APIKeyValidator checks a presented key; when it is nil, protected routes
+	// answer 503 rather than falling open.
+	APIKeyAuthEnabled bool
+	APIKeyValidator   APIKeyValidator
+
 	// Changelog is the breaking-change history served at /v1/changelog. It is
 	// loaded from the hand-maintained CHANGELOG.yaml at start-up.
 	Changelog []changelog.Entry
@@ -231,9 +237,13 @@ func (s *Server) Handler() http.Handler {
 		if rt.ServedBy != "" {
 			continue
 		}
-		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
+		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
+		if rt.Premium && s.APIKeyAuthEnabled {
+			h = APIKeyMiddleware(s.APIKeyValidator, s.Log, h)
+		}
+		mux.Handle(rt.Method+" "+rt.Pattern, h)
 	}
 	// The documentation page also answers with a trailing slash.
 	mux.HandleFunc("GET /docs/{$}", s.docsUI)
@@ -2779,7 +2789,7 @@ func parseAuditCursor(token string) (*store.AuditCursor, bool) {
 
 // corsAllowHeaders and corsMaxAge are advertised on preflight responses.
 const (
-	corsAllowHeaders = "Authorization, Content-Type"
+	corsAllowHeaders = "Authorization, Content-Type, X-Api-Key"
 	corsMaxAge       = "600"
 )
 
