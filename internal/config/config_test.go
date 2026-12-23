@@ -358,6 +358,9 @@ func TestLoadDefaults(t *testing.T) {
 	if got.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", got.Port)
 	}
+	if got.GRPCPort != "50051" {
+		t.Errorf("GRPCPort = %q, want 50051", got.GRPCPort)
+	}
 	if got.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want info", got.LogLevel)
 	}
@@ -584,6 +587,28 @@ func TestReporterStaleThresholdConfiguration(t *testing.T) {
 	t.Setenv("REPORTER_STALE_THRESHOLD", "-1h")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 		t.Fatalf("want negative threshold error, got %v", err)
+	}
+}
+
+func TestReconcileIntervalCanBeDisabled(t *testing.T) {
+	setBase(t)
+	t.Setenv("RECONCILE_INTERVAL", "0")
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with RECONCILE_INTERVAL=0: %v", err)
+	}
+	if got.ReconcileInterval != 0 {
+		t.Fatalf("ReconcileInterval = %v, want 0", got.ReconcileInterval)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "-1m")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative RECONCILE_INTERVAL error = %v", err)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "500ms")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+		t.Fatalf("short RECONCILE_INTERVAL error = %v", err)
 	}
 }
 
@@ -882,6 +907,8 @@ func TestValidateRejectsBadOptionalValues(t *testing.T) {
 		name, value, want string
 	}{
 		{"PORT", "70000", "PORT"},
+		{"GRPC_PORT", "70000", "GRPC_PORT"},
+		{"GRPC_PORT", "nope", "GRPC_PORT"},
 		{"STELLAR_RPC_URL", "not-a-url", "STELLAR_RPC_URL"},
 		{"HORIZON_CHECK_URL", "ftp://example.org", "HORIZON_CHECK_URL"},
 		{"KEEP_AWAKE_URL", "localhost:8080", "KEEP_AWAKE_URL"},

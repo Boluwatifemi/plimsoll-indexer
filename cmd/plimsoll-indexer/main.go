@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,8 +21,13 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api/grpcv1"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/changelog"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/config"
@@ -126,6 +132,17 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		return err
 	}
 	defer db.Close()
+
+	// The Redis cache is optional: if it cannot be reached at start-up, keep
+	// serving from Postgres rather than failing the process.
+	if cfg.RedisURL != "" {
+		cacheLog := loggers.worker.With("component", "cache")
+		if err := db.EnableCoverageCache(ctx, cfg.RedisURL, cfg.RedisCacheTTL, cacheLog); err != nil {
+			log.Warn("redis coverage cache disabled", "err", err)
+		} else {
+			cacheLog.Info("redis coverage cache enabled", "ttl", cfg.RedisCacheTTL)
+		}
+	}
 
 	// Ingestion publishes into this hub, and /v1/events streams from it. It is
 	// in-process: one instance fans out to its own clients, and a reconnecting
@@ -267,20 +284,25 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 
 	// Repairs what an ingestion gap lost by reading contract state back.
 	// Reading is simulation, so this needs no key and runs even on an instance
-	// that cannot sign.
+	// that cannot sign. RECONCILE_INTERVAL=0 turns periodic reconciliation off.
 	reconcileLog := loggers.worker.With("job", "reconcile")
-	reconciler := &worker.Reconciler{
-		Invoker:            &soroban.Reader{RPC: rpc},
-		Store:              db,
-		LedgerID:           cfg.CoverageLedgerID,
-		ReporterRegistryID: cfg.ReporterRegistryID,
-		Events:             cfg.EventFilter,
-		Log:                reconcileLog,
+	if cfg.ReconcileInterval > 0 {
+		reconciler := &worker.Reconciler{
+			Invoker:            &soroban.Reader{RPC: rpc},
+			Store:              db,
+			LedgerID:           cfg.CoverageLedgerID,
+			ReporterRegistryID: cfg.ReporterRegistryID,
+			Events:             cfg.EventFilter,
+			Log:                reconcileLog,
+		}
+		if err := reconciler.Run(ctx); err != nil {
+			reconcileLog.Error("initial reconcile failed", "err", err)
+		}
+		jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
+		reconcileLog.Info("periodic reconciliation enabled", "interval", cfg.ReconcileInterval)
+	} else {
+		reconcileLog.Info("periodic reconciliation disabled (RECONCILE_INTERVAL=0)")
 	}
-	if err := reconciler.Run(ctx); err != nil {
-		reconcileLog.Error("initial reconcile failed", "err", err)
-	}
-	jobs.startEvery(ctx, "reconcile", cfg.ReconcileInterval, reconcileLog, reconciler.Run)
 
 	gapLog := loggers.worker.With("job", "coverage-gap")
 	coverageGapMonitor := &worker.CoverageGapMonitor{
@@ -314,7 +336,9 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	if err := contractCode.Run(ctx); err != nil {
 		codeLog.Error("initial contract code read failed", "err", err)
 	}
-	jobs.startEvery(ctx, "contract_code", cfg.ReconcileInterval, codeLog, contractCode.Run)
+	if cfg.ReconcileInterval > 0 {
+		jobs.startEvery(ctx, "contract_code", cfg.ReconcileInterval, codeLog, contractCode.Run)
+	}
 
 	tomlLog := loggers.worker.With("job", "toml")
 	tomlSync := &worker.TomlSync{
@@ -495,6 +519,29 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		IdleTimeout:       60 * time.Second, // Reclaims keep-alive connections that are left idle.
 		MaxHeaderBytes:    1 << 20,          // Caps request headers at 1 MiB to limit per-connection memory use.
 	}
+	var (
+		grpcServer *grpc.Server
+		grpcErr    = make(chan error, 1)
+	)
+	if cfg.GRPCPort != "" && cfg.GRPCPort != "0" {
+		lis, err := net.Listen("tcp", ":"+cfg.GRPCPort)
+		if err != nil {
+			return fmt.Errorf("listen gRPC: %w", err)
+		}
+		grpcServer = grpc.NewServer()
+		grpcv1.RegisterIndexerServer(grpcServer, api.NewGRPCServer(apiServer))
+		healthSrv := health.NewServer()
+		healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(grpcServer, healthSrv)
+		reflection.Register(grpcServer)
+		go func() {
+			if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				grpcErr <- err
+				stop()
+			}
+		}()
+		loggers.api.Info("gRPC listening", "addr", lis.Addr())
+	}
 	var shutdownDeadline atomic.Int64
 	go func() {
 		<-ctx.Done()
@@ -506,7 +553,24 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	loggers.api.Info("listening", "addr", srv.Addr)
 	err = srv.ListenAndServe()
 	stop()
+	if grpcServer != nil {
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(cfg.ShutdownTimeout):
+			grpcServer.Stop()
+		}
+	}
 	jobs.wait(shutdownRemaining(shutdownDeadline.Load(), cfg.ShutdownTimeout), log)
+	select {
+	case err := <-grpcErr:
+		return fmt.Errorf("serve gRPC: %w", err)
+	default:
+	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

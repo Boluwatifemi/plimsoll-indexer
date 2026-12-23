@@ -61,6 +61,8 @@ type Config struct {
 	DatabasePassword     string
 	DatabasePasswordName string
 	Port                 string
+	// GRPCPort is the port the gRPC read API listens on. "0" disables it.
+	GRPCPort string
 	// RPCURL is the primary Soroban RPC endpoint, RPCURLs[0].
 	RPCURL string
 	// RPCURLs is every Soroban RPC endpoint the indexer uses: the primary one
@@ -142,6 +144,12 @@ type Config struct {
 	// registration reaches /v1/reporters within about one ledger (roughly 5s)
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
+
+	// RedisURL enables the optional Redis cache for hot coverage reads. Empty
+	// keeps the cache off. RedisCacheTTL bounds how long an entry lives before
+	// it is read from Postgres again; writes also invalidate it.
+	RedisURL      string
+	RedisCacheTTL time.Duration
 
 	// EventFilter selects the event types ingestion indexes. Its zero value is
 	// all of them.
@@ -307,6 +315,7 @@ func Validate() (Config, Report) {
 		DatabaseURL:          os.Getenv("DATABASE_URL"),
 		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
 		Port:                 envOr("PORT", "8080"),
+		GRPCPort:             envOr("GRPC_PORT", "50051"),
 		HorizonURL:           strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
 		HorizonCheckURL:      strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
 		NetworkPassphrase:    envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
@@ -326,6 +335,7 @@ func Validate() (Config, Report) {
 		LogLevelIngest:       levels.Ingest,
 		Environment:          strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
 		KeepAwakeURL:         keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
 	i := rep.add("NETWORK", "enum: testnet | mainnet | standalone", c.Network, false, false)
@@ -341,6 +351,20 @@ func Validate() (Config, Report) {
 	i = rep.add("PORT", "port (1-65535)", c.Port, false, false)
 	if n, err := strconv.Atoi(c.Port); err != nil || n < 1 || n > 65535 {
 		rep.fail(i, fmt.Errorf("PORT %q is not a port number between 1 and 65535", c.Port))
+	}
+
+	i = rep.add("GRPC_PORT", "port (1-65535) or 0 to disable", c.GRPCPort, false, false)
+	if c.GRPCPort != "0" {
+		if n, err := strconv.Atoi(c.GRPCPort); err != nil || n < 1 || n > 65535 {
+			rep.fail(i, fmt.Errorf("GRPC_PORT %q is not a port number between 1 and 65535 (or 0 to disable)", c.GRPCPort))
+		}
+	}
+
+	i = rep.add("REDIS_URL", "redis:// or rediss:// URL; empty disables", c.RedisURL, false, true)
+	if c.RedisURL != "" {
+		if err := validateRedisURL(c.RedisURL); err != nil {
+			rep.fail(i, fmt.Errorf("REDIS_URL: %w", err))
+		}
 	}
 
 	c.loadRPCEndpoints(&rep, preset)
@@ -645,7 +669,7 @@ func (c *Config) loadDurations(rep *Report) {
 	}{
 		{name: "INGEST_INTERVAL", def: "10s", dst: &c.IngestInterval, external: true},
 		{name: "POST_INTERVAL", def: "15m", dst: &c.PostInterval, external: true},
-		{name: "RECONCILE_INTERVAL", def: "15m", dst: &c.ReconcileInterval, external: true},
+		{name: "RECONCILE_INTERVAL", def: "15m", dst: &c.ReconcileInterval, external: true, zeroDisables: true},
 		{name: "REPOST_AFTER", def: "6h", dst: &c.RepostAfter},
 		{name: "TOML_INTERVAL", def: "6h", dst: &c.TomlInterval, external: true},
 		{name: "WEBHOOK_INTERVAL", def: "1m", dst: &c.WebhookInterval},
@@ -653,6 +677,7 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
 		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
 		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
+		{name: "REDIS_CACHE_TTL", def: "30s", dst: &c.RedisCacheTTL},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
 	}
 	for _, d := range durations {
@@ -667,6 +692,9 @@ func (c *Config) loadDurations(rep *Report) {
 		case !d.zeroDisables && v <= 0:
 			// time.NewTicker panics on these.
 			rep.fail(i, fmt.Errorf("%s must be positive, got %s", d.name, v))
+		case d.zeroDisables && v == 0:
+			// Zero turns the check off and bypasses the external floor.
+			*d.dst = 0
 		case d.external && v < minInterval:
 			rep.fail(i, fmt.Errorf("%s must be at least %s, got %s", d.name, minInterval, v))
 		default:
@@ -857,6 +885,27 @@ func validateURL(raw string) error {
 	}
 	if u.Host == "" {
 		return errors.New("must include a host")
+	}
+	return nil
+}
+
+// validateRedisURL checks a Redis connection URL accepted by go-redis.
+func validateRedisURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	switch u.Scheme {
+	case "redis", "rediss":
+		if u.Host == "" {
+			return errors.New("must include a host")
+		}
+	case "unix":
+		if u.Path == "" {
+			return errors.New("unix URL must include a socket path")
+		}
+	default:
+		return errors.New("must use redis://, rediss:// or unix://")
 	}
 	return nil
 }

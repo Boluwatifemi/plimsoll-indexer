@@ -605,6 +605,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/{sac}/tier-history:
+    get:
+      summary: Coverage tier changes over time for an asset
+      description: >-
+        Reports each instant the effective coverage tier changed, oldest first.
+        The tier at an instant is the tier of the best report posted at or before
+        it, using the same latest-per-tier and as_of rules as coverage(); only a
+        change of tier creates an entry, so a newer report at the same tier does
+        not.
+      operationId: getAssetTierHistory
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+        - $ref: '#/components/parameters/MinTier'
+      responses:
+        '200':
+          description: Coverage tier transitions, oldest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TierHistory'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/reports/export.csv:
     get:
       summary: Export complete reserve report history for an asset
@@ -2662,6 +2686,48 @@ components:
           items:
             $ref: '#/components/schemas/CoveragePoint'
       required: [sac, min_tier, interval, from, to, points]
+    TierHistory:
+      type: object
+      description: Coverage tier changes over time, oldest first.
+      properties:
+        sac:
+          type: string
+          example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+        min_tier:
+          type: string
+          enum: [transcribed, issuer_signed, auditor_signed]
+          example: "transcribed"
+        changes:
+          type: array
+          items:
+            type: object
+            properties:
+              at:
+                type: string
+                format: date-time
+                description: When the report that caused the change was posted.
+              tier:
+                type: string
+                enum: [transcribed, issuer_signed, auditor_signed]
+              previous_tier:
+                type: [string, "null"]
+                enum: [transcribed, issuer_signed, auditor_signed, null]
+                description: Null for the first qualifying report.
+              reporter:
+                type: string
+              as_of:
+                type: string
+                format: date-time
+              posted_at:
+                type: string
+                format: date-time
+              doc_uri:
+                type: string
+              source:
+                type: string
+                enum: [event, chain]
+            required: [at, tier, previous_tier, reporter, as_of, posted_at, doc_uri, source]
+      required: [sac, min_tier, changes]
     Asset:
       type: object
       properties:
