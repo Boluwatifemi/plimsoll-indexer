@@ -33,6 +33,22 @@ type streamEvent struct {
 // duplicate by id. A client that stops reading is dropped by the hub rather
 // than delaying ingestion, and reconnects with Last-Event-ID to resume.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	s.streamEvents(w, r, "")
+}
+
+// assetEvents serves the per-asset view of the ingested event stream.
+func (s *Server) assetEvents(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	s.streamEvents(w, r, sac)
+}
+
+func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sac string) {
 	if s.Events == nil {
 		writeErrorMessage(w, http.StatusServiceUnavailable, "event streaming is not configured")
 		return
@@ -69,7 +85,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	lastID := r.Header.Get("Last-Event-ID")
 	if lastID != "" {
 		var err error
-		lastID, err = s.replay(r.Context(), w, ctrl, lastID, writeTimeout)
+		lastID, err = s.replay(r.Context(), w, ctrl, lastID, writeTimeout, sac)
 		if err != nil {
 			// The headers are already out, so the only honest signal left is
 			// closing the connection: the client reconnects and resumes from
@@ -103,6 +119,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				continue
 			}
+			if sac != "" && !eventMatchesSAC(ev, sac) {
+				continue
+			}
 			// Replayed and live delivery can overlap; the id is the same event
 			// id the chain assigned, so one comparison removes the duplicate.
 			if frame.ID != "" && lastID != "" && frame.ID <= lastID {
@@ -118,27 +137,43 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func eventMatchesSAC(ev any, sac string) bool {
+	switch e := ev.(type) {
+	case soroban.AssetListed:
+		return e.SAC == sac
+	case soroban.SupplyPosted:
+		return e.SAC == sac
+	case soroban.ReservePosted:
+		return e.SAC == sac
+	default:
+		return false
+	}
+}
+
 // replay writes every stored event after afterID and returns the id of the
 // last frame sent.
-func (s *Server) replay(ctx context.Context, w http.ResponseWriter, ctrl *http.ResponseController, afterID string, timeout time.Duration) (string, error) {
+func (s *Server) replay(ctx context.Context, w http.ResponseWriter, ctrl *http.ResponseController, afterID string, timeout time.Duration, sac string) (string, error) {
 	for {
 		stored, err := s.Store.EventsSince(ctx, afterID, replayBatch)
 		if err != nil {
 			return afterID, err
 		}
-		sent := 0
+		processed := 0
 		for _, ev := range stored {
 			frame, ok := renderEvent(ev)
 			if !ok || frame.ID == "" || frame.ID <= afterID {
 				continue
 			}
+			afterID = frame.ID
+			processed++
+			if sac != "" && !eventMatchesSAC(ev, sac) {
+				continue
+			}
 			if err := writeFrame(w, ctrl, timeout, frame); err != nil {
 				return afterID, err
 			}
-			afterID = frame.ID
-			sent++
 		}
-		if len(stored) < replayBatch || sent == 0 {
+		if len(stored) < replayBatch || processed == 0 {
 			return afterID, nil
 		}
 	}

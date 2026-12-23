@@ -68,3 +68,57 @@ func TestCredibilityWeightsRejectsAndEmpties(t *testing.T) {
 		t.Errorf("an asset with no reporters = %+v, want an empty array and a zero total", body)
 	}
 }
+
+func TestAssetBondEndpoint(t *testing.T) {
+	name := "Acme"
+	large := big.NewInt(0).SetUint64(1_234_567_890_123_456_789)
+	f := newFake()
+	f.stakes = map[string][]coverage.ReporterStake{sac: {
+		{Reporter: "GUNKNOWN", Tier: coverage.TierIssuerSigned, ReportCount: 1, LastReportAsOf: now},
+		{Reporter: "GKNOWN", Name: &name, Tier: coverage.TierAuditorSigned, ReportCount: 3, LastReportAsOf: now, Stake: large},
+	}}
+	srv := serverFor(f)
+	defer srv.Close()
+
+	body := get(t, srv, "/v1/assets/"+sac+"/bond", http.StatusOK)
+	if body["sac"] != sac || body["min_tier"] != "transcribed" ||
+		body["total_known_bond_stroops"] != large.String() || body["unknown_bond_reporters"].(float64) != 1 {
+		t.Fatalf("bond response = %+v", body)
+	}
+	reporters := body["reporters"].([]any)
+	if len(reporters) != 2 {
+		t.Fatalf("reporters = %+v, want 2", reporters)
+	}
+	first := reporters[0].(map[string]any)
+	if first["reporter"] != "GKNOWN" || first["name"] != "Acme" ||
+		first["bond_stroops"] != large.String() || first["tier"] != "auditor_signed" ||
+		first["report_count"].(float64) != 3 {
+		t.Errorf("known bond = %+v", first)
+	}
+	unknown := reporters[1].(map[string]any)
+	if _, ok := unknown["bond_stroops"]; !ok || unknown["bond_stroops"] != nil {
+		t.Errorf("unknown bond = %+v, want present null", unknown)
+	}
+
+	strong := get(t, srv, "/v1/assets/"+sac+"/bond?min_tier=3", http.StatusOK)
+	if strong["total_known_bond_stroops"] != large.String() || len(strong["reporters"].([]any)) != 1 {
+		t.Errorf("min_tier=3 response = %+v", strong)
+	}
+}
+
+func TestAssetBondRejectsInvalidAssetAndTier(t *testing.T) {
+	srv := server()
+	defer srv.Close()
+	for path, want := range map[string]struct {
+		status int
+		code   string
+	}{
+		"/v1/assets/not-a-sac/bond":              {http.StatusBadRequest, "invalid_sac"},
+		"/v1/assets/" + sac + "/bond?min_tier=4": {http.StatusBadRequest, "invalid_min_tier"},
+		"/v1/assets/" + unlistedSAC(t) + "/bond": {http.StatusNotFound, "asset_not_listed"},
+	} {
+		if body := get(t, srv, path, want.status); body["code"] != want.code {
+			t.Errorf("%s: code = %v, want %s", path, body["code"], want.code)
+		}
+	}
+}
