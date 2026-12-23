@@ -1,26 +1,23 @@
-// Package store persists indexed Plimsoll state in Postgres.
 package store
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
+	"golang.org/x/crypto/bcrypt"
 	"math/big"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
-
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
-	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -46,9 +43,6 @@ type Store struct {
 	// is already readable through the REST endpoints. Nil publishes nothing.
 	Publisher Publisher
 
-	// cache is the optional Redis read-through cache for hot coverage reads.
-	// It is nil unless EnableCoverageCache succeeded; cache failures degrade
-	// to Postgres rather than failing requests.
 	cacheMu sync.RWMutex
 	cache   *coverageCache
 }
@@ -207,16 +201,7 @@ func measureQuery(op string) func() {
 	}
 }
 
-func (s *Store) Close() {
-	s.cacheMu.Lock()
-	cache := s.cache
-	s.cache = nil
-	s.cacheMu.Unlock()
-	if cache != nil {
-		_ = cache.client.Close()
-	}
-	s.pool.Close()
-}
+func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
@@ -548,11 +533,7 @@ func (s *Store) applyDecoded(ctx context.Context, events []any) error {
 	if err := refreshLatestCoverage(ctx, tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	s.invalidateCoverageCache(ctx)
-	return nil
+	return tx.Commit(ctx)
 }
 
 // refreshLatestCoverage keeps the materialised latest coverage in step with
@@ -2091,11 +2072,71 @@ func (s *Store) ApplyReplayEvents(ctx context.Context, events []any) (ReplaySumm
 	if err := tx.Commit(ctx); err != nil {
 		return summary, fmt.Errorf("commit replay: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return summary, nil
 }
 
 // CreateAPIKey stores a bcrypt hash and returns the selector used to locate it.
+type WebhookDeliveryItem struct {
+	ID          int64
+	URL         string
+	Payload     string
+	Attempts    int
+	MaxAttempts int
+	NextRetryAt time.Time
+	LastError   *string
+	Dead        bool
+}
+
+func (s *Store) DequeueWebhookDelivery(ctx context.Context) (*WebhookDeliveryItem, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var item WebhookDeliveryItem
+	var lastErr pgtype.Text
+	err = tx.QueryRow(ctx, `
+		SELECT id, url, payload, attempts, max_attempts, next_retry_at, last_error, dead
+		FROM webhook_delivery_queue
+		WHERE NOT dead AND next_retry_at <= now()
+		ORDER BY next_retry_at
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`).Scan(
+		&item.ID, &item.URL, &item.Payload, &item.Attempts, &item.MaxAttempts, &item.NextRetryAt, &lastErr, &item.Dead,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lastErr.Valid {
+		s := lastErr.String
+		item.LastError = &s
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM webhook_delivery_queue WHERE id = $1`, id)
+	return err
+}
+
+func (s *Store) DeadLetterWebhookDelivery(ctx context.Context, id int64, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET dead = true, last_error = $2, updated_at = now() WHERE id = $1`, id, errMsg)
+	return err
+}
+
+func (s *Store) RetryWebhookDelivery(ctx context.Context, id int64, nextRetry time.Time, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET attempts = attempts + 1, next_retry_at = $2, last_error = $3, updated_at = now() WHERE id = $1`, id, nextRetry, errMsg)
+	return err
+}
+
 func (s *Store) CreateAPIKey(ctx context.Context, keyHash string) (int64, error) {
 	var id int64
 	err := s.pool.QueryRow(ctx,
@@ -2398,7 +2439,6 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit prune: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return out, nil
 }
 
@@ -2505,7 +2545,6 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit reindex delete: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return out, nil
 }
 
@@ -2634,16 +2673,10 @@ func (s *Store) ListPendingDocChecks(ctx context.Context, limit int) ([]coverage
 // SaveDocCheck records the result of a document hash verification. result must
 // be one of "match", "mismatch", or "unreachable".
 func (s *Store) SaveDocCheck(ctx context.Context, eventID, result string) error {
-	tag, err := s.pool.Exec(ctx,
+	_, err := s.pool.Exec(ctx,
 		`UPDATE reserve_reports SET doc_check = $2 WHERE event_id = $1`,
 		eventID, result)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		s.invalidateCoverageCache(ctx)
-	}
-	return nil
+	return err
 }
 
 // ---- vaults -----------------------------------------------------------------
@@ -2741,4 +2774,21 @@ func (s *Store) ListFailedWebhookAttempts(ctx context.Context, webhookID int64, 
 		return nil, fmt.Errorf("list failed webhook attempts rows: %w", err)
 	}
 	return out, nil
+}
+
+type ProtocolStats struct {
+	TotalAssets    int64 `json:"total_assets"`
+	TotalReporters int64 `json:"total_reporters"`
+	TotalReports   int64 `json:"total_reports"`
+}
+
+func (s *Store) GetStats(ctx context.Context) (ProtocolStats, error) {
+	var stats ProtocolStats
+	err := s.pool.QueryRow(ctx, `
+		SELECT 
+		  (SELECT COUNT(*) FROM assets),
+		  (SELECT COUNT(*) FROM reporters WHERE deleted_at IS NULL),
+		  (SELECT COUNT(*) FROM reserve_reports)
+	`).Scan(&stats.TotalAssets, &stats.TotalReporters, &stats.TotalReports)
+	return stats, err
 }

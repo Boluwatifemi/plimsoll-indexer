@@ -1537,22 +1537,15 @@ responses:
 			Handle:  (*Server).stats,
 			Premium: true,
 			Doc: `
-summary: Aggregate indexer statistics
-description: >-
-  Counts across the indexed set. The response is cached in memory for up
-  to 60 seconds, so values may lag the database by that much.
+summary: Global protocol statistics (total assets, reporters, reports)
 operationId: getStats
-security:
-  - ApiKeyAuth: []
 responses:
   '200':
-    description: Aggregate statistics
+    description: Global protocol statistics
     content:
       application/json:
         schema:
           $ref: '#/components/schemas/Stats'
-  '401':
-    $ref: '#/components/responses/APIKeyUnauthorized'
   '500':
     description: Statistics could not be read
     content:

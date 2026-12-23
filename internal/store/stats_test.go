@@ -76,3 +76,15 @@ func TestStatsEmpty(t *testing.T) {
 		t.Errorf("stats on empty database = %+v, want zero", st)
 	}
 }
+func TestGetStats(t *testing.T) {
+	db, _ := openStore(t)
+	ctx := context.Background()
+
+	stats, err := db.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStats: %v", err)
+	}
+	if stats.TotalAssets != 0 || stats.TotalReporters != 0 || stats.TotalReports != 0 {
+		t.Errorf("expected zero stats initially, got %+v", stats)
+	}
+}
