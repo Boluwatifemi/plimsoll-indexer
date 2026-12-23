@@ -1549,6 +1549,69 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/reporters/{address}/reports/latest:
+    get:
+      summary: Get most recent report by reporter
+      operationId: latestReporterReport
+      parameters:
+        - $ref: '#/components/parameters/ReporterAddress'
+      responses:
+        '200':
+          description: Most recent reserve report by the reporter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          description: Reporter not found or no reports
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/assets/{sac}/reports/count:
+    get:
+      summary: Get report count without full list
+      operationId: assetReportCount
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+      responses:
+        '200':
+          description: Total report count for the asset
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                required: [count]
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
+  /v1/assets/{sac}/supply/history:
+    get:
+      summary: Get historical circulating supply data
+      operationId: assetSupplyHistory
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+      responses:
+        '200':
+          description: Historical supply data
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Supply'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
   /v1/reporters/{address}/stake-lock:
     get:
       summary: Get whether open disputes hold a reporter's stake, and until when

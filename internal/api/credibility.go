@@ -68,3 +68,69 @@ func (s *Server) credibilityWeights(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, out)
 }
+
+func isValidAddress(address string) bool {
+	return len(address) == 56 && (address[0] == 'G' || address[0] == 'C')
+}
+
+func failInvalidRequest(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+}
+
+func failNotFound(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": msg})
+}
+
+func (s *Server) latestReporterReport(w http.ResponseWriter, r *http.Request) {
+	address := r.PathValue("address")
+	if !isValidAddress(address) {
+		failInvalidRequest(w, "invalid reporter address")
+		return
+	}
+	reports, err := s.Store.ReporterReports(r.Context(), address)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if len(reports) == 0 {
+		failNotFound(w, "reporter not found or no reports")
+		return
+	}
+	writeJSON(w, http.StatusOK, reports[0])
+}
+
+func (s *Server) assetReportCount(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	count, err := s.Store.ReportHistoryCount(r.Context(), sac)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"count": count})
+}
+
+func (s *Server) assetSupplyHistory(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := parseLimit(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	history, err := s.Store.SupplyHistory(r.Context(), sac, limit)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, history)
+}

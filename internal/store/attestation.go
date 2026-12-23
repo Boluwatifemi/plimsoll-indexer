@@ -62,3 +62,69 @@ func (s *Store) Attestation(ctx context.Context, sac string) (Attestation, error
 	}
 	return a, nil
 }
+
+// LatestReporterReport returns the most recent report by a reporter address.
+func (s *Store) LatestReporterReport(ctx context.Context, address string) (any, bool, error) {
+	var r struct {
+		ID     string    `json:"id"`
+		SAC    string    `json:"sac"`
+		AsOf   time.Time `json:"as_of"`
+		Amount string    `json:"amount"`
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, sac, as_of, amount
+		FROM reports
+		WHERE reporter = $1
+		ORDER BY as_of DESC, id DESC
+		LIMIT 1`, address).Scan(&r.ID, &r.SAC, &r.AsOf, &r.Amount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("latest reporter report for %s: %w", address, err)
+	}
+	return r, true, nil
+}
+
+// AssetReportCount returns the report count for an asset.
+func (s *Store) AssetReportCount(ctx context.Context, sac string) (int64, error) {
+	var count int64
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM reports WHERE sac = $1`, sac).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("asset report count for %s: %w", sac, err)
+	}
+	return count, nil
+}
+
+// AssetSupplyHistory returns historical circulating supply data for an asset.
+func (s *Store) AssetSupplyHistory(ctx context.Context, sac string) (any, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT ledger, amount, breakdown_hash, posted_at
+		FROM supply_history
+		WHERE sac = $1
+		ORDER BY ledger DESC`, sac)
+	if err != nil {
+		return nil, fmt.Errorf("asset supply history for %s: %w", sac, err)
+	}
+	defer rows.Close()
+	var history []map[string]any
+	for rows.Next() {
+		var ledger uint32
+		var amount string
+		var breakdownHash string
+		var postedAt time.Time
+		if err := rows.Scan(&ledger, &amount, &breakdownHash, &postedAt); err != nil {
+			return nil, fmt.Errorf("scan supply history: %w", err)
+		}
+		history = append(history, map[string]any{
+			"ledger":         ledger,
+			"amount":         amount,
+			"breakdown_hash": breakdownHash,
+			"posted_at":      postedAt.UTC(),
+		})
+	}
+	if history == nil {
+		history = []map[string]any{}
+	}
+	return history, nil
+}
