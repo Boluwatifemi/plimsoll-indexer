@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,8 +21,13 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/api/grpcv1"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/buildinfo"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/changelog"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/config"
@@ -500,6 +506,29 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		IdleTimeout:       60 * time.Second, // Reclaims keep-alive connections that are left idle.
 		MaxHeaderBytes:    1 << 20,          // Caps request headers at 1 MiB to limit per-connection memory use.
 	}
+	var (
+		grpcServer *grpc.Server
+		grpcErr    = make(chan error, 1)
+	)
+	if cfg.GRPCPort != "" && cfg.GRPCPort != "0" {
+		lis, err := net.Listen("tcp", ":"+cfg.GRPCPort)
+		if err != nil {
+			return fmt.Errorf("listen gRPC: %w", err)
+		}
+		grpcServer = grpc.NewServer()
+		grpcv1.RegisterIndexerServer(grpcServer, api.NewGRPCServer(apiServer))
+		healthSrv := health.NewServer()
+		healthSrv.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(grpcServer, healthSrv)
+		reflection.Register(grpcServer)
+		go func() {
+			if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				grpcErr <- err
+				stop()
+			}
+		}()
+		loggers.api.Info("gRPC listening", "addr", lis.Addr())
+	}
 	var shutdownDeadline atomic.Int64
 	go func() {
 		<-ctx.Done()
@@ -511,7 +540,24 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	loggers.api.Info("listening", "addr", srv.Addr)
 	err = srv.ListenAndServe()
 	stop()
+	if grpcServer != nil {
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(cfg.ShutdownTimeout):
+			grpcServer.Stop()
+		}
+	}
 	jobs.wait(shutdownRemaining(shutdownDeadline.Load(), cfg.ShutdownTimeout), log)
+	select {
+	case err := <-grpcErr:
+		return fmt.Errorf("serve gRPC: %w", err)
+	default:
+	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

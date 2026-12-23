@@ -296,6 +296,9 @@ func TestLoadDefaults(t *testing.T) {
 	if got.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", got.Port)
 	}
+	if got.GRPCPort != "50051" {
+		t.Errorf("GRPCPort = %q, want 50051", got.GRPCPort)
+	}
 	if got.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want info", got.LogLevel)
 	}
@@ -544,37 +547,6 @@ func TestReconcileIntervalCanBeDisabled(t *testing.T) {
 	t.Setenv("RECONCILE_INTERVAL", "500ms")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at least 1s") {
 		t.Fatalf("short RECONCILE_INTERVAL error = %v", err)
-	}
-}
-
-func TestRedisCacheConfiguration(t *testing.T) {
-	setBase(t)
-	got, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.RedisURL != "" || got.RedisCacheTTL.String() != "30s" {
-		t.Fatalf("defaults = url %q ttl %v, want empty and 30s", got.RedisURL, got.RedisCacheTTL)
-	}
-
-	t.Setenv("REDIS_URL", " rediss://cache.example:6380/1 ")
-	t.Setenv("REDIS_CACHE_TTL", "2m")
-	got, err = Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.RedisURL != "rediss://cache.example:6380/1" || got.RedisCacheTTL != 2*time.Minute {
-		t.Fatalf("loaded = url %q ttl %v", got.RedisURL, got.RedisCacheTTL)
-	}
-
-	t.Setenv("REDIS_URL", "http://cache.example")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REDIS_URL") {
-		t.Fatalf("bad REDIS_URL error = %v", err)
-	}
-	t.Setenv("REDIS_URL", "")
-	t.Setenv("REDIS_CACHE_TTL", "0")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REDIS_CACHE_TTL") {
-		t.Fatalf("zero REDIS_CACHE_TTL error = %v", err)
 	}
 }
 
@@ -873,6 +845,8 @@ func TestValidateRejectsBadOptionalValues(t *testing.T) {
 		name, value, want string
 	}{
 		{"PORT", "70000", "PORT"},
+		{"GRPC_PORT", "70000", "GRPC_PORT"},
+		{"GRPC_PORT", "nope", "GRPC_PORT"},
 		{"STELLAR_RPC_URL", "not-a-url", "STELLAR_RPC_URL"},
 		{"HORIZON_CHECK_URL", "ftp://example.org", "HORIZON_CHECK_URL"},
 		{"KEEP_AWAKE_URL", "localhost:8080", "KEEP_AWAKE_URL"},

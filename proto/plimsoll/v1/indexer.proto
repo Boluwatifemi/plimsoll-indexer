@@ -1,0 +1,335 @@
+// Plimsoll indexer gRPC API.
+//
+// Mirrors the core read surface of the HTTP API (GET /v1/...) with protobuf
+// messages so latency-sensitive clients can avoid JSON encoding and repeated
+// HTTP connection setup. Field names and values follow the REST JSON shapes.
+syntax = "proto3";
+
+package plimsoll.v1;
+
+option go_package = "github.com/plimsoll-protocol/plimsoll-indexer/internal/api/grpcv1;grpcv1";
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+service Indexer {
+  rpc GetNetworkInfo(GetNetworkInfoRequest) returns (NetworkInfo);
+  rpc GetVersion(GetVersionRequest) returns (VersionInfo);
+  rpc GetHealth(GetHealthRequest) returns (HealthResponse);
+
+  rpc ListAssets(ListAssetsRequest) returns (ListAssetsResponse);
+  rpc GetAsset(GetAssetRequest) returns (Asset);
+  rpc SearchAssets(SearchAssetsRequest) returns (ListAssetsResponse);
+  rpc GetAssetsBatch(GetAssetsBatchRequest) returns (ListAssetsResponse);
+
+  rpc GetAssetSupply(GetAssetSupplyRequest) returns (GetAssetSupplyResponse);
+  rpc GetAssetReports(GetAssetReportsRequest) returns (GetAssetReportsResponse);
+  rpc GetAssetCoverageNow(GetAssetCoverageNowRequest) returns (CoverageNow);
+  rpc GetAssetCoverageSeries(GetAssetCoverageSeriesRequest) returns (GetAssetCoverageSeriesResponse);
+  rpc GetAssetTierHistory(GetAssetTierHistoryRequest) returns (GetAssetTierHistoryResponse);
+  rpc GetAssetCovered(GetAssetCoveredRequest) returns (GetAssetCoveredResponse);
+  rpc BatchCoverage(BatchCoverageRequest) returns (BatchCoverageResponse);
+
+  rpc ListReporters(ListReportersRequest) returns (ListReportersResponse);
+  rpc ListDisputes(ListDisputesRequest) returns (ListDisputesResponse);
+  rpc ListIssuers(ListIssuersRequest) returns (ListIssuersResponse);
+  rpc GetStats(GetStatsRequest) returns (Stats);
+}
+
+message GetNetworkInfoRequest {}
+message NetworkInfo {
+  string network_passphrase = 1;
+  string rpc_url = 2;
+  string horizon_url = 3;
+  string coverage_ledger_id = 4;
+  string reporter_registry_id = 5;
+}
+
+message GetVersionRequest {}
+message VersionInfo {
+  string version = 1;
+  string commit = 2;
+  string go = 3;
+}
+
+message GetHealthRequest {}
+message HealthResponse {
+  string status = 1;
+  uint32 ingested_to_ledger = 2;
+  uint32 last_event_ledger = 3;
+  google.protobuf.Timestamp last_event_at = 4;
+  optional int64 last_event_age_seconds = 5;
+}
+
+message Supply {
+  string amount = 1;
+  uint32 ledger = 2;
+  google.protobuf.Timestamp posted_at = 3;
+  string breakdown_hash = 4;
+  string poster = 5;
+  string tx_hash = 6;
+  string source = 7;
+  optional string protocol_version = 8;
+}
+
+message Report {
+  string tier = 1;
+  string amount = 2;
+  optional string doc_check = 3;
+  google.protobuf.Timestamp as_of = 4;
+  google.protobuf.Timestamp posted_at = 5;
+  string reporter = 6;
+  string doc_hash = 7;
+  string doc_uri = 8;
+  string tx_hash = 9;
+  string source = 10;
+  optional string protocol_version = 11;
+}
+
+message Coverage {
+  optional uint32 bps = 1;
+  optional string ratio = 2;
+  string tier = 3;
+  string supply = 4;
+  string reserves = 5;
+  uint32 supply_ledger = 6;
+  google.protobuf.Timestamp supply_posted_at = 7;
+  google.protobuf.Timestamp report_as_of = 8;
+  int64 report_age_seconds = 9;
+  int64 supply_age_seconds = 10;
+  string reporter = 11;
+  string doc_uri = 12;
+}
+
+message Asset {
+  string sac = 1;
+  string code = 2;
+  string issuer = 3;
+  uint32 listed_ledger = 4;
+  google.protobuf.Timestamp listed_at = 5;
+  string toml = 6;
+  google.protobuf.Timestamp toml_checked_at = 7;
+  optional string toml_error = 8;
+  Supply supply = 9;
+  map<string, Report> reports = 10;
+  Coverage coverage = 11;
+}
+
+message ListAssetsRequest {
+  uint32 min_tier = 1;
+  uint32 limit = 2;
+  string cursor = 3;
+}
+message ListAssetsResponse {
+  repeated Asset assets = 1;
+  optional string next_cursor = 2;
+}
+
+message GetAssetRequest {
+  string sac = 1;
+  uint32 min_tier = 2;
+}
+
+message SearchAssetsRequest {
+  string q = 1;
+  uint32 min_tier = 2;
+}
+
+message GetAssetsBatchRequest {
+  repeated string sacs = 1;
+  uint32 min_tier = 2;
+}
+
+message GetAssetSupplyRequest {
+  string sac = 1;
+  uint32 limit = 2;
+}
+message GetAssetSupplyResponse {
+  repeated Supply supply = 1;
+  int64 total = 2;
+}
+
+message GetAssetReportsRequest {
+  string sac = 1;
+  uint32 limit = 2;
+}
+message GetAssetReportsResponse {
+  repeated Report reports = 1;
+  int64 total = 2;
+}
+
+message GetAssetCoverageNowRequest {
+  string sac = 1;
+}
+message CoverageNow {
+  optional uint32 bps = 1;
+  string tier = 2;
+  google.protobuf.Timestamp as_of = 3;
+  string reporter = 4;
+}
+
+message GetAssetCoverageSeriesRequest {
+  string sac = 1;
+  uint32 min_tier = 2;
+  google.protobuf.Timestamp from = 3;
+  google.protobuf.Timestamp to = 4;
+  string interval = 5;
+}
+message SeriesPoint {
+  google.protobuf.Timestamp at = 1;
+  Coverage coverage = 2;
+}
+message GetAssetCoverageSeriesResponse {
+  string sac = 1;
+  string min_tier = 2;
+  string interval = 3;
+  google.protobuf.Timestamp from = 4;
+  google.protobuf.Timestamp to = 5;
+  repeated SeriesPoint points = 6;
+}
+
+message GetAssetTierHistoryRequest {
+  string sac = 1;
+  uint32 min_tier = 2;
+}
+message TierChange {
+  google.protobuf.Timestamp at = 1;
+  string tier = 2;
+  optional string previous_tier = 3;
+  string reporter = 4;
+  google.protobuf.Timestamp as_of = 5;
+  google.protobuf.Timestamp posted_at = 6;
+  string doc_uri = 7;
+  string source = 8;
+}
+message GetAssetTierHistoryResponse {
+  string sac = 1;
+  string min_tier = 2;
+  repeated TierChange changes = 3;
+}
+
+message GetAssetCoveredRequest {
+  string sac = 1;
+  uint32 min_tier = 2;
+  optional uint32 min_bps = 3;
+  google.protobuf.Duration max_age = 4;
+}
+message GetAssetCoveredResponse {
+  bool covered = 1;
+  string reason = 2;
+}
+
+message BatchCoverageRequest {
+  repeated string sacs = 1;
+}
+message BatchCoverageItem {
+  string sac = 1;
+  Coverage coverage = 2;
+}
+message BatchCoverageResponse {
+  repeated BatchCoverageItem assets = 1;
+}
+
+message ReporterAnchor {
+  string status = 1;
+  string home_domain = 2;
+  google.protobuf.Timestamp checked_at = 3;
+  google.protobuf.Timestamp verified_at = 4;
+}
+message Reporter {
+  string address = 1;
+  string role = 2;
+  string name = 3;
+  string display_name = 4;
+  optional string website_uri = 5;
+  optional string contact_hash = 6;
+  bool active = 7;
+  google.protobuf.Timestamp updated_at = 8;
+  google.protobuf.Timestamp deleted_at = 9;
+  google.protobuf.Timestamp suspended_until = 10;
+  optional string tier = 11;
+  int32 asset_count = 12;
+  int32 report_count = 13;
+  optional int32 reputation_score = 14;
+  google.protobuf.Timestamp expires_at = 15;
+  ReporterAnchor anchor = 16;
+}
+message ListReportersRequest {
+  optional string tier = 1;
+  optional bool active = 2;
+  string sort = 3;
+  string order = 4;
+  uint32 limit = 5;
+  uint32 offset = 6;
+  optional bool include_deleted = 7;
+}
+message ListReportersResponse {
+  repeated Reporter reporters = 1;
+  optional int32 next_offset = 2;
+}
+
+message Dispute {
+  string sac = 1;
+  string reporter = 2;
+  string disputer = 3;
+  string status = 4;
+  string resolution = 5;
+  google.protobuf.Timestamp report_as_of = 6;
+  uint32 hold_until_ledger = 7;
+  uint32 opened_ledger = 8;
+  google.protobuf.Timestamp opened_at = 9;
+  optional uint32 resolved_ledger = 10;
+  google.protobuf.Timestamp resolved_at = 11;
+  string tx_hash = 12;
+}
+message ListDisputesRequest {
+  string status = 1;
+  string sac = 2;
+  string reporter = 3;
+  string disputer = 4;
+  uint32 limit = 5;
+  uint32 offset = 6;
+}
+message ListDisputesResponse {
+  repeated Dispute disputes = 1;
+  optional int32 next_offset = 2;
+}
+
+message IssuerCoverage {
+  optional uint32 bps = 1;
+  string tier = 2;
+  google.protobuf.Timestamp as_of = 3;
+  string reporter = 4;
+  bool covered = 5;
+}
+message IssuerAsset {
+  string sac = 1;
+  string code = 2;
+  google.protobuf.Timestamp listed_at = 3;
+  IssuerCoverage coverage = 4;
+}
+message Issuer {
+  string issuer = 1;
+  int32 asset_count = 2;
+  bool covered = 3;
+  repeated IssuerAsset assets = 4;
+}
+message ListIssuersRequest {
+  uint32 limit = 1;
+  optional bool covered = 2;
+  string cursor = 3;
+}
+message ListIssuersResponse {
+  repeated Issuer issuers = 1;
+  optional string next_cursor = 2;
+}
+
+message GetStatsRequest {}
+message Stats {
+  int64 total_assets = 1;
+  int64 covered_assets = 2;
+  int64 total_reporters = 3;
+  int64 active_reporters = 4;
+  int64 reports_today = 5;
+  int64 ingest_lag_seconds = 6;
+}

@@ -61,6 +61,8 @@ type Config struct {
 	DatabasePassword     string
 	DatabasePasswordName string
 	Port                 string
+	// GRPCPort is the port the gRPC read API listens on. "0" disables it.
+	GRPCPort string
 	// RPCURL is the primary Soroban RPC endpoint, RPCURLs[0].
 	RPCURL string
 	// RPCURLs is every Soroban RPC endpoint the indexer uses: the primary one
@@ -307,6 +309,7 @@ func Validate() (Config, Report) {
 		DatabaseURL:          os.Getenv("DATABASE_URL"),
 		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
 		Port:                 envOr("PORT", "8080"),
+		GRPCPort:             envOr("GRPC_PORT", "50051"),
 		HorizonURL:           strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
 		HorizonCheckURL:      strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
 		NetworkPassphrase:    envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
@@ -342,6 +345,13 @@ func Validate() (Config, Report) {
 	i = rep.add("PORT", "port (1-65535)", c.Port, false, false)
 	if n, err := strconv.Atoi(c.Port); err != nil || n < 1 || n > 65535 {
 		rep.fail(i, fmt.Errorf("PORT %q is not a port number between 1 and 65535", c.Port))
+	}
+
+	i = rep.add("GRPC_PORT", "port (1-65535) or 0 to disable", c.GRPCPort, false, false)
+	if c.GRPCPort != "0" {
+		if n, err := strconv.Atoi(c.GRPCPort); err != nil || n < 1 || n > 65535 {
+			rep.fail(i, fmt.Errorf("GRPC_PORT %q is not a port number between 1 and 65535 (or 0 to disable)", c.GRPCPort))
+		}
 	}
 
 	i = rep.add("REDIS_URL", "redis:// or rediss:// URL; empty disables", c.RedisURL, false, true)
