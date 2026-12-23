@@ -693,6 +693,34 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/tier-history",
+			Handle:  (*Server).tierHistory,
+			Doc: `
+summary: Coverage tier changes over time for an asset
+description: >-
+  Reports each instant the effective coverage tier changed, oldest first.
+  The tier at an instant is the tier of the best report posted at or before
+  it, using the same latest-per-tier and as_of rules as coverage(); only a
+  change of tier creates an entry, so a newer report at the same tier does
+  not.
+operationId: getAssetTierHistory
+parameters:
+  - $ref: '#/components/parameters/SAC'
+  - $ref: '#/components/parameters/MinTier'
+responses:
+  '200':
+    description: Coverage tier transitions, oldest first
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/TierHistory'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/reports/export.csv",
 			Handle:  (*Server).reportExport,
 			Doc: `

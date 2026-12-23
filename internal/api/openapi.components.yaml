@@ -470,6 +470,48 @@ schemas:
         items:
           $ref: '#/components/schemas/CoveragePoint'
     required: [sac, min_tier, interval, from, to, points]
+  TierHistory:
+    type: object
+    description: Coverage tier changes over time, oldest first.
+    properties:
+      sac:
+        type: string
+        example: "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
+      min_tier:
+        type: string
+        enum: [transcribed, issuer_signed, auditor_signed]
+        example: "transcribed"
+      changes:
+        type: array
+        items:
+          type: object
+          properties:
+            at:
+              type: string
+              format: date-time
+              description: When the report that caused the change was posted.
+            tier:
+              type: string
+              enum: [transcribed, issuer_signed, auditor_signed]
+            previous_tier:
+              type: [string, "null"]
+              enum: [transcribed, issuer_signed, auditor_signed, null]
+              description: Null for the first qualifying report.
+            reporter:
+              type: string
+            as_of:
+              type: string
+              format: date-time
+            posted_at:
+              type: string
+              format: date-time
+            doc_uri:
+              type: string
+            source:
+              type: string
+              enum: [event, chain]
+          required: [at, tier, previous_tier, reporter, as_of, posted_at, doc_uri, source]
+    required: [sac, min_tier, changes]
   Asset:
     type: object
     properties:

@@ -336,6 +336,30 @@ type seriesJSON struct {
 	Points   []seriesPointJSON `json:"points"`
 }
 
+// tierHistoryReader is implemented by stores that can return every report for
+// an asset in posting order. Stores without it fall back to the paged report
+// history so older fakes and implementations keep working.
+type tierHistoryReader interface {
+	TierHistoryReports(ctx context.Context, sac string) ([]coverage.Report, error)
+}
+
+type tierChangeJSON struct {
+	At           time.Time `json:"at"`
+	Tier         string    `json:"tier"`
+	PreviousTier *string   `json:"previous_tier"`
+	Reporter     string    `json:"reporter"`
+	AsOf         time.Time `json:"as_of"`
+	PostedAt     time.Time `json:"posted_at"`
+	DocURI       string    `json:"doc_uri"`
+	Source       string    `json:"source"`
+}
+
+type tierHistoryJSON struct {
+	SAC     string           `json:"sac"`
+	MinTier string           `json:"min_tier"`
+	Changes []tierChangeJSON `json:"changes"`
+}
+
 type statsJSON struct {
 	TotalAssets      int64 `json:"totalAssets"`
 	CoveredAssets    int64 `json:"coveredAssets"`
@@ -1188,6 +1212,58 @@ func (s *Server) reportHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, map[string]any{"reports": out})
+}
+
+// tierHistory reports every time the tier coverage selects for an asset
+// changed, oldest change first, for reports of at least min_tier.
+func (s *Server) tierHistory(w http.ResponseWriter, r *http.Request) {
+	sac, ok := parseSAC(w, r)
+	if !ok {
+		return
+	}
+	minTier, ok := parseTier(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireAsset(w, r, sac) {
+		return
+	}
+	var (
+		reports []coverage.Report
+		err     error
+	)
+	if reader, ok := s.Store.(tierHistoryReader); ok {
+		reports, err = reader.TierHistoryReports(r.Context(), sac)
+	} else {
+		reports, err = s.Store.ReportHistory(r.Context(), sac, 1000)
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	transitions := coverage.TierHistory(reports, minTier)
+	out := tierHistoryJSON{
+		SAC:     sac,
+		MinTier: coverage.TierName(minTier),
+		Changes: make([]tierChangeJSON, 0, len(transitions)),
+	}
+	for _, tr := range transitions {
+		item := tierChangeJSON{
+			At:       tr.At.UTC(),
+			Tier:     coverage.TierName(tr.Tier),
+			Reporter: tr.Report.Reporter,
+			AsOf:     tr.Report.AsOf.UTC(),
+			PostedAt: tr.Report.PostedAt.UTC(),
+			DocURI:   tr.Report.DocURI,
+			Source:   tr.Report.Source,
+		}
+		if tr.PreviousTier != 0 {
+			prev := coverage.TierName(tr.PreviousTier)
+			item.PreviousTier = &prev
+		}
+		out.Changes = append(out.Changes, item)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // covered answers the contract's is_covered question for one asset, with the

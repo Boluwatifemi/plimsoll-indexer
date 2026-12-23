@@ -76,6 +76,7 @@ type fake struct {
 	codeEpochs         map[string][]store.CodeEpoch
 	reporterReports    map[string][]store.ReporterReportRow
 	reporterReportsErr error
+	tierHistory        map[string][]coverage.Report
 	stats              store.Stats
 	// reporterList replaces the default reporter when set.
 	reporterList []coverage.Reporter
@@ -295,6 +296,10 @@ func (f *fake) LatestReportsBySAC(_ context.Context, sacs []string) (map[string]
 }
 
 func (f *fake) SupplyHistoryCount(context.Context, string) (int64, error) { return 12, nil }
+
+func (f *fake) TierHistoryReports(_ context.Context, sac string) ([]coverage.Report, error) {
+	return f.tierHistory[sac], nil
+}
 
 func (f *fake) LatestReports(_ context.Context, sac string) (map[uint32]coverage.Report, error) {
 	return f.reports[sac], nil
@@ -2587,4 +2592,50 @@ func corsRequest(t *testing.T, srv *httptest.Server, method, path, origin string
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	return resp.StatusCode, resp.Header
+}
+
+func TestTierHistoryEndpoint(t *testing.T) {
+	t0 := time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)
+	f := &fake{
+		assets: []coverage.Asset{{SAC: sac, Code: "PUSD", Issuer: "GISS"}},
+		tierHistory: map[string][]coverage.Report{
+			sac: {
+				{Tier: coverage.TierTranscribed, AsOf: t0, PostedAt: t0.Add(time.Hour), Reporter: "GT", DocURI: "https://t", Source: "event"},
+				{Tier: coverage.TierAuditorSigned, AsOf: t0.Add(time.Hour), PostedAt: t0.Add(2 * time.Hour), Reporter: "GA", DocURI: "https://a", Source: "event"},
+			},
+		},
+	}
+	s := &Server{Store: f, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := s.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/assets/"+sac+"/tier-history", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got tierHistoryJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SAC != sac || got.MinTier != "transcribed" || len(got.Changes) != 2 {
+		t.Fatalf("response = %+v", got)
+	}
+	if got.Changes[0].Tier != "transcribed" || got.Changes[0].PreviousTier != nil {
+		t.Errorf("first change = %+v", got.Changes[0])
+	}
+	if got.Changes[1].Tier != "auditor_signed" || got.Changes[1].PreviousTier == nil || *got.Changes[1].PreviousTier != "transcribed" {
+		t.Errorf("second change = %+v", got.Changes[1])
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/assets/"+sac+"/tier-history?min_tier=3", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("min_tier=3 status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Changes) != 1 || got.Changes[0].Tier != "auditor_signed" {
+		t.Fatalf("min_tier=3 changes = %+v", got.Changes)
+	}
 }
