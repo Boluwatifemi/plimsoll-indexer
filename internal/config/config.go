@@ -141,17 +141,17 @@ type Config struct {
 	Environment string
 	// RetentionDays is how long snapshots, reports and breakdowns are kept.
 	// Zero keeps them forever.
-RetentionDays         int
-	ArchiveRetentionDays  int
-	MultiNetwork          bool
-	TestnetRPCURL         string
-	TestnetPassphrase     string
-	TestnetCoverageID     string
-	TestnetRegistryID     string
-	MainnetRPCURL         string
-	MainnetPassphrase     string
-	MainnetCoverageID     string
-	MainnetRegistryID     string
+	RetentionDays        int
+	ArchiveRetentionDays int
+	MultiNetwork         bool
+	TestnetRPCURL        string
+	TestnetPassphrase    string
+	TestnetCoverageID    string
+	TestnetRegistryID    string
+	MainnetRPCURL        string
+	MainnetPassphrase    string
+	MainnetCoverageID    string
+	MainnetRegistryID    string
 	// LogRotationMaxMB is the maximum size in megabytes before log rotation occurs.
 	LogRotationMaxMB int
 	// LogRotationMaxBackups is the maximum number of old log files to retain.
