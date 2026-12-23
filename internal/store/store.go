@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -43,12 +42,6 @@ type Store struct {
 	// transaction that stored them commits, so live API streams see data that
 	// is already readable through the REST endpoints. Nil publishes nothing.
 	Publisher Publisher
-
-	// cache is the optional Redis read-through cache for hot coverage reads.
-	// It is nil unless EnableCoverageCache succeeded; cache failures degrade
-	// to Postgres rather than failing requests.
-	cacheMu sync.RWMutex
-	cache   *coverageCache
 }
 
 // Publisher is the fan-out surface ingestion needs. It must not block: the
@@ -172,16 +165,7 @@ func measureQuery(op string) func() {
 	}
 }
 
-func (s *Store) Close() {
-	s.cacheMu.Lock()
-	cache := s.cache
-	s.cache = nil
-	s.cacheMu.Unlock()
-	if cache != nil {
-		_ = cache.client.Close()
-	}
-	s.pool.Close()
-}
+func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
@@ -301,9 +285,6 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
-	}
-	if len(written) > 0 {
-		s.invalidateCoverageCache(ctx)
 	}
 	if s.Publisher != nil && len(written) > 0 {
 		s.Publisher.Publish(written)
@@ -457,11 +438,7 @@ func (s *Store) applyDecoded(ctx context.Context, events []any) error {
 	if err := refreshLatestCoverage(ctx, tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	s.invalidateCoverageCache(ctx)
-	return nil
+	return tx.Commit(ctx)
 }
 
 // refreshLatestCoverage keeps the materialised latest coverage in step with
@@ -482,7 +459,6 @@ func (s *Store) RefreshLatestCoverage(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return fmt.Errorf("refresh latest_coverage: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return nil
 }
 
@@ -966,7 +942,7 @@ func (s *Store) SupplyHistoryCount(ctx context.Context, sac string) (int64, erro
 }
 
 // LatestSupply returns nil when nothing has been posted.
-func (s *Store) latestSupplyDB(ctx context.Context, sac string) (*coverage.Supply, error) {
+func (s *Store) LatestSupply(ctx context.Context, sac string) (*coverage.Supply, error) {
 	defer measureQuery("latest_supply")()
 	var sp coverage.Supply
 	var amount string
@@ -999,7 +975,7 @@ func (s *Store) latestSupplyDB(ctx context.Context, sac string) (*coverage.Suppl
 }
 
 // LatestSupplies returns the newest supply snapshot for each requested SAC.
-func (s *Store) latestSuppliesDB(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
+func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
 	out := make(map[string]*coverage.Supply)
 	if len(sacs) == 0 {
 		return out, nil
@@ -1037,7 +1013,7 @@ func (s *Store) latestSuppliesDB(ctx context.Context, sacs []string) (map[string
 }
 
 // LatestReportsBySAC returns the newest report for each tier of each requested SAC.
-func (s *Store) latestReportsBySACDB(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
+func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
 	out := make(map[string]map[uint32]coverage.Report)
 	if len(sacs) == 0 {
 		return out, nil
@@ -1267,7 +1243,7 @@ func (s *Store) SeriesReports(ctx context.Context, sac string, from, to time.Tim
 }
 
 // LatestReports returns the newest report (by as_of) for each tier.
-func (s *Store) latestReportsDB(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
+func (s *Store) LatestReports(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
 	defer measureQuery("latest_reports")()
 	list, err := s.queryReports(ctx, latestReportsSQL, sac)
 	if err != nil {
@@ -1387,7 +1363,7 @@ func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestRepo
 
 // BatchCoverage returns the latest supply and reserve reports for each SAC
 // using one query.
-func (s *Store) batchCoverageDB(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
+func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
 	out := make(map[string]CoverageData, len(sacs))
 	for _, sac := range sacs {
 		if _, ok := out[sac]; !ok {
@@ -2000,7 +1976,6 @@ func (s *Store) ApplyReplayEvents(ctx context.Context, events []any) (ReplaySumm
 	if err := tx.Commit(ctx); err != nil {
 		return summary, fmt.Errorf("commit replay: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return summary, nil
 }
 
@@ -2368,7 +2343,6 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit prune: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return out, nil
 }
 
@@ -2475,7 +2449,6 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit reindex delete: %w", err)
 	}
-	s.invalidateCoverageCache(ctx)
 	return out, nil
 }
 
@@ -2604,16 +2577,10 @@ func (s *Store) ListPendingDocChecks(ctx context.Context, limit int) ([]coverage
 // SaveDocCheck records the result of a document hash verification. result must
 // be one of "match", "mismatch", or "unreachable".
 func (s *Store) SaveDocCheck(ctx context.Context, eventID, result string) error {
-	tag, err := s.pool.Exec(ctx,
+	_, err := s.pool.Exec(ctx,
 		`UPDATE reserve_reports SET doc_check = $2 WHERE event_id = $1`,
 		eventID, result)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		s.invalidateCoverageCache(ctx)
-	}
-	return nil
+	return err
 }
 
 // ---- vaults -----------------------------------------------------------------
@@ -2720,10 +2687,10 @@ type ProtocolStats struct {
 
 func (s *Store) GetStats(ctx context.Context) (ProtocolStats, error) {
 	var stats ProtocolStats
-	err := s.db.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		SELECT 
 		  (SELECT COUNT(*) FROM assets),
-		  (SELECT COUNT(*) FROM reporters WHERE revoked_at_ledger IS NULL),
+		  (SELECT COUNT(*) FROM reporters WHERE deleted_at IS NULL),
 		  (SELECT COUNT(*) FROM reserve_reports)
 	`).Scan(&stats.TotalAssets, &stats.TotalReporters, &stats.TotalReports)
 	return stats, err
