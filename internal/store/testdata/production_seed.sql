@@ -33,6 +33,16 @@ INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at) 
 INSERT INTO reporter_suspensions (address, suspended_until) VALUES ('GREPORTER', '2026-10-03T00:00:00Z');
 INSERT INTO reporter_stakes (address, stake, updated_ledger, updated_at, source) VALUES ('GAUDITOR', 5000000000, 105, '2026-10-01T00:00:30Z', 'event');
 INSERT INTO reporter_anchors (address, status, checked_at) VALUES ('GREPORTER', 'not_listed', '2026-10-02T00:00:00Z');
+INSERT INTO reporter_bans (address, reason, banned_ledger, banned_at, event_id, tx_hash)
+    VALUES ('GBANNED', 'fraudulent reports', 117, '2026-10-02T02:30:00Z', 'ban-1', 'tx-7');
+INSERT INTO reporter_delegations (reporter, delegate, set_event_id, set_ledger, set_at, set_tx_hash, ended_event_id, ended_ledger, ended_at, ended_tx_hash, end_reason) VALUES
+    ('GREPORTER', 'GHOTWALLET1', 'delegate-1', 106, '2026-10-01T00:01:00Z', 'tx-8', 'delegate-2', 107, '2026-10-01T00:02:00Z', 'tx-9', 'replaced'),
+    ('GREPORTER', 'GHOTWALLET2', 'delegate-2', 107, '2026-10-01T00:02:00Z', 'tx-9', NULL, NULL, NULL, NULL, NULL);
+INSERT INTO coverage_bond_events (event_id, reporter, kind, amount, balance_after, ledger, closed_at, tx_hash, contract) VALUES
+    ('bond-1', 'GREPORTER', 'deposit', 1000000000, 1000000000, 108, '2026-10-01T00:03:00Z', 'tx-10', 'CREGISTRY'),
+    ('bond-2', 'GREPORTER', 'forfeit', 250000000, 750000000, 116, '2026-10-02T02:10:00Z', 'tx-11', 'CREGISTRY');
+INSERT INTO coverage_bonds (reporter, balance, total_deposited, total_forfeited, forfeit_count, last_event_id, updated_ledger, updated_at)
+    VALUES ('GREPORTER', 750000000, 1000000000, 250000000, 1, 'bond-2', 116, '2026-10-02T02:10:00Z');
 
 INSERT INTO disputes (event_id, sac, report_as_of, reporter, disputer, status, opened_ledger, opened_at)
     VALUES ('dispute-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GREPORTER', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
@@ -53,5 +63,7 @@ INSERT INTO webhook_deliveries (webhook_id, event, delivery_latency_ms, attempte
 INSERT INTO webhook_dlq (webhook_id, payload, last_error, attempts) SELECT id, '{}', 'webhook returned status 500', 4 FROM webhooks;
 INSERT INTO coverage_webhooks (url, sac, min_bps, min_tier) VALUES ('https://receiver.example/b', 'CSAC1', 9500, 1);
 INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FROM coverage_webhooks;
+INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
+    VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
 
 REFRESH MATERIALIZED VIEW latest_coverage;

@@ -1465,6 +1465,151 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/reporters/banned",
+			Handle:  (*Server).bannedReporters,
+			Doc: `
+summary: List permanently banned reporter addresses
+description: Newest ban first. X-Total-Count is the number of banned addresses.
+operationId: listBannedReporters
+parameters:
+  - $ref: '#/components/parameters/Limit'
+  - $ref: '#/components/parameters/Offset'
+responses:
+  '200':
+    description: One page of banned reporters
+    headers:
+      X-Total-Count:
+        description: Number of banned addresses
+        schema:
+          type: integer
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            banned_reporters:
+              type: array
+              items:
+                $ref: '#/components/schemas/BannedReporter'
+            next_offset:
+              type: integer
+              description: Offset of the next page; absent on the last page
+          required:
+            - banned_reporters
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/reporters/{address}/delegation",
+			Handle:  (*Server).reporterDelegation,
+			Doc: `
+summary: Delegation relationships of a reporter address
+description: >-
+  The delegate the address appointed to post on its behalf, the reporters that
+  currently delegate to it, and its appointment history newest first.
+operationId: getReporterDelegation
+parameters:
+  - name: address
+    in: path
+    required: true
+    description: Stellar account (G...) or contract (C...) address
+    schema:
+      type: string
+      pattern: '^[GC][A-Z2-7]{55}$'
+  - $ref: '#/components/parameters/Limit'
+responses:
+  '200':
+    description: Delegation relationships; empty for an address with none
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterDelegation'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/admin/materialized-views",
+			Handle:  (*Server).listMaterializedViews,
+			Doc: `
+summary: List materialized views and their last manual rebuild
+operationId: listMaterializedViews
+security:
+  - WebhookAdminAuth: []
+responses:
+  '200':
+    description: Materialized views in the indexer schema
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            materialized_views:
+              type: array
+              items:
+                $ref: '#/components/schemas/MaterializedView'
+          required:
+            - materialized_views
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "POST",
+			Pattern: "/v1/admin/materialized-views/{name}/refresh",
+			Handle:  (*Server).refreshMaterializedView,
+			Doc: `
+summary: Rebuild a materialized view now
+description: >-
+  For operators who changed the rows a view summarises outside ingestion.
+  With concurrently=true the view stays readable during the rebuild; this
+  needs a unique index on the view.
+operationId: refreshMaterializedView
+security:
+  - WebhookAdminAuth: []
+parameters:
+  - name: name
+    in: path
+    required: true
+    schema:
+      type: string
+      example: latest_coverage
+  - name: concurrently
+    in: query
+    required: false
+    schema:
+      type: boolean
+      default: false
+responses:
+  '200':
+    description: The view was rebuilt
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ViewRefresh'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '401':
+    $ref: '#/components/responses/Unauthorized'
+  '404':
+    description: No materialized view with that name
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '409':
+    description: A rebuild of this view is already running
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'
+  '503':
+    $ref: '#/components/responses/OpsNotConfigured'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/proof",
 			Handle:  (*Server).reserveProof,
 			Doc: `
