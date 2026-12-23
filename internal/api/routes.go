@@ -1458,7 +1458,6 @@ description: >
   Lists every asset where this reporter has posted a reserve report, along with
   their per-asset coverage share (bps) and tier. This is useful for
   credentialing/whitelisting a reporter's coverage across the protocol.
-operationId: reporterContributions
 parameters:
   - $ref: '#/components/parameters/ReporterAddress'
   - name: min_tier

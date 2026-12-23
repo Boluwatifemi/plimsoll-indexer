@@ -1301,6 +1301,99 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/reporters/{address}/contributions:
+    get:
+      summary: Get per-asset coverage share list for a reporter
+      operationId: reporterContributions
+      description: >
+        Lists every asset where this reporter has posted a reserve report, along with
+        their per-asset coverage share (bps) and tier. This is useful for
+        credentialing/whitelisting a reporter's coverage across the protocol.
+      parameters:
+        - $ref: '#/components/parameters/ReporterAddress'
+        - name: min_tier
+          in: query
+          required: false
+          description: Minimum tier level to include (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+          schema:
+            type: integer
+            enum: [1, 2, 3]
+            default: 1
+        - name: min_bps
+          in: query
+          required: false
+          description: Minimum coverage in basis points to include
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 4294967295
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of assets to return (1-1000)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: offset
+          in: query
+          required: false
+          description: Number of assets to skip
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Per-asset coverage share list for the reporter
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contributions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        sac:
+                          type: string
+                          description: Asset contract address
+                        code:
+                          type: string
+                          description: Asset code
+                        issuer:
+                          type: string
+                          description: Asset issuer address
+                        tier:
+                          type: integer
+                          description: Report tier (1=transcribed, 2=issuer_signed, 3=auditor_signed)
+                        bps:
+                          type: integer
+                          description: Coverage in basis points (null when nothing is owed)
+                        as_of:
+                          type: string
+                          format: date-time
+                          description: Report as_of timestamp
+                        reporter:
+                          type: string
+                          description: Reporter address
+                        doc_uri:
+                          type: string
+                          description: Report document URI
+                      required: [sac, tier, bps, as_of, reporter]
+                  total_assets:
+                    type: integer
+                    description: Total number of assets the reporter has reports for
+                required: [contributions]
+        '400':
+          description: Invalid request parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/breakdowns/{hash}:
     get:
       summary: Get raw supply breakdown by hash
