@@ -70,7 +70,13 @@ type Config struct {
 	// MaxRPCDriftLedgers is how far the RPC endpoints may differ before the
 	// drift monitor logs a warning.
 	MaxRPCDriftLedgers uint32
-	HorizonURL         string
+	// HTTP API rate limiting. PerIP and PerKey are requests allowed per
+	// Window; zero disables that bucket. Enabled defaults to true.
+	RateLimitEnabled bool
+	RateLimitPerIP   int
+	RateLimitPerKey  int
+	RateLimitWindow  time.Duration
+	HorizonURL       string
 	// HorizonCheckURL is a second, independent Horizon the poster compares the
 	// supply against before signing it on chain. One Horizon is one point of
 	// trust for the only figure this indexer asserts itself. Empty disables the
@@ -429,6 +435,7 @@ func Validate() (Config, Report) {
 
 	c.loadWebhooks(&rep)
 	c.loadDurations(&rep)
+	c.loadRateLimits(&rep)
 
 	i = rep.add("KEEP_AWAKE_URL", `URL or "none"`, c.KeepAwakeURL, false, false)
 	if c.KeepAwakeURL != "" {
@@ -666,6 +673,73 @@ func (c *Config) loadDurations(rep *Report) {
 			*d.dst = v
 		}
 	}
+}
+
+// loadRateLimits reads the HTTP API rate-limit settings. Alternate variable
+// names are accepted for compatibility with older deployment configurations;
+// the canonical names are documented in .env.example.
+func (c *Config) loadRateLimits(rep *Report) {
+	enabledValue, enabledName := firstEnv("RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED")
+	if enabledValue == "" {
+		enabledValue = "true"
+	}
+	i := rep.add("RATE_LIMIT_ENABLED", "boolean", enabledValue, false, false)
+	if enabled, err := strconv.ParseBool(enabledValue); err != nil {
+		rep.fail(i, fmt.Errorf("%s: %w", enabledName, err))
+	} else {
+		c.RateLimitEnabled = enabled
+	}
+
+	perIPValue, perIPName := firstEnv("RATE_LIMIT_PER_IP", "RATE_LIMIT_IP",
+		"RATE_LIMIT_REQUESTS_PER_IP", "RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM",
+		"RATE_LIMIT_IP_PER_MINUTE", "RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP")
+	if perIPValue == "" {
+		perIPValue = "120"
+	}
+	i = rep.add("RATE_LIMIT_PER_IP", "non-negative integer; 0 disables", perIPValue, false, false)
+	perIP, err := strconv.Atoi(perIPValue)
+	if err != nil || perIP < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perIPName, perIPValue))
+	} else {
+		c.RateLimitPerIP = perIP
+	}
+
+	perKeyValue, perKeyName := firstEnv("RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY",
+		"RATE_LIMIT_REQUESTS_PER_KEY", "RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM",
+		"RATE_LIMIT_KEY_PER_MINUTE", "RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY")
+	if perKeyValue == "" {
+		perKeyValue = "600"
+	}
+	i = rep.add("RATE_LIMIT_PER_KEY", "non-negative integer; 0 disables", perKeyValue, false, false)
+	perKey, err := strconv.Atoi(perKeyValue)
+	if err != nil || perKey < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perKeyName, perKeyValue))
+	} else {
+		c.RateLimitPerKey = perKey
+	}
+
+	windowValue, windowName := firstEnv("RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD")
+	if windowValue == "" {
+		windowValue = "1m"
+	}
+	i = rep.add("RATE_LIMIT_WINDOW", "positive duration", windowValue, false, false)
+	window, err := time.ParseDuration(windowValue)
+	if err != nil || window <= 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a positive duration (e.g. 1m)", windowName, windowValue))
+	} else {
+		c.RateLimitWindow = window
+	}
+}
+
+// firstEnv returns the first non-empty environment variable among names and
+// the name that supplied it (or names[0] when none is set).
+func firstEnv(names ...string) (value, name string) {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v, n
+		}
+	}
+	return "", names[0]
 }
 
 func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {

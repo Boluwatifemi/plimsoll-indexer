@@ -470,6 +470,19 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 		Gauges:  gauges,
 		Metrics: observations,
 	}
+	if cfg.RateLimitEnabled && (cfg.RateLimitPerIP > 0 || cfg.RateLimitPerKey > 0) {
+		apiServer.RateLimit = api.NewRateLimiter(api.RateLimitConfig{
+			PerIP:  cfg.RateLimitPerIP,
+			PerKey: cfg.RateLimitPerKey,
+			Window: cfg.RateLimitWindow,
+		})
+		loggers.api.Info("rate limiting enabled",
+			"per_ip", cfg.RateLimitPerIP,
+			"per_key", cfg.RateLimitPerKey,
+			"window", cfg.RateLimitWindow.String())
+	} else {
+		loggers.api.Info("rate limiting disabled")
+	}
 	if webhookDispatcher != nil {
 		apiServer.WebhookRetryer = webhookDispatcher
 	}
