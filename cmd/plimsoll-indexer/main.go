@@ -127,6 +127,17 @@ func run(cfg config.Config, build buildinfo.Info, loggers *componentLoggers) err
 	}
 	defer db.Close()
 
+	// The Redis cache is optional: if it cannot be reached at start-up, keep
+	// serving from Postgres rather than failing the process.
+	if cfg.RedisURL != "" {
+		cacheLog := loggers.worker.With("component", "cache")
+		if err := db.EnableCoverageCache(ctx, cfg.RedisURL, cfg.RedisCacheTTL, cacheLog); err != nil {
+			log.Warn("redis coverage cache disabled", "err", err)
+		} else {
+			cacheLog.Info("redis coverage cache enabled", "ttl", cfg.RedisCacheTTL)
+		}
+	}
+
 	// Ingestion publishes into this hub, and /v1/events streams from it. It is
 	// in-process: one instance fans out to its own clients, and a reconnecting
 	// client replays what it missed from Postgres.

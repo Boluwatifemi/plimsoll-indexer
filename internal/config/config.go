@@ -137,6 +137,12 @@ type Config struct {
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
 
+	// RedisURL enables the optional Redis cache for hot coverage reads. Empty
+	// keeps the cache off. RedisCacheTTL bounds how long an entry lives before
+	// it is read from Postgres again; writes also invalidate it.
+	RedisURL      string
+	RedisCacheTTL time.Duration
+
 	// EventFilter selects the event types ingestion indexes. Its zero value is
 	// all of them.
 	EventFilter soroban.EventFilter
@@ -320,6 +326,7 @@ func Validate() (Config, Report) {
 		LogLevelIngest:       levels.Ingest,
 		Environment:          strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
 		KeepAwakeURL:         keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
 	i := rep.add("NETWORK", "enum: testnet | mainnet | standalone", c.Network, false, false)
@@ -335,6 +342,13 @@ func Validate() (Config, Report) {
 	i = rep.add("PORT", "port (1-65535)", c.Port, false, false)
 	if n, err := strconv.Atoi(c.Port); err != nil || n < 1 || n > 65535 {
 		rep.fail(i, fmt.Errorf("PORT %q is not a port number between 1 and 65535", c.Port))
+	}
+
+	i = rep.add("REDIS_URL", "redis:// or rediss:// URL; empty disables", c.RedisURL, false, true)
+	if c.RedisURL != "" {
+		if err := validateRedisURL(c.RedisURL); err != nil {
+			rep.fail(i, fmt.Errorf("REDIS_URL: %w", err))
+		}
 	}
 
 	c.loadRPCEndpoints(&rep, preset)
@@ -646,6 +660,7 @@ func (c *Config) loadDurations(rep *Report) {
 		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
 		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
 		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
+		{name: "REDIS_CACHE_TTL", def: "30s", dst: &c.RedisCacheTTL},
 		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
 	}
 	for _, d := range durations {
@@ -786,6 +801,27 @@ func validateURL(raw string) error {
 	}
 	if u.Host == "" {
 		return errors.New("must include a host")
+	}
+	return nil
+}
+
+// validateRedisURL checks a Redis connection URL accepted by go-redis.
+func validateRedisURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	switch u.Scheme {
+	case "redis", "rediss":
+		if u.Host == "" {
+			return errors.New("must include a host")
+		}
+	case "unix":
+		if u.Path == "" {
+			return errors.New("unix URL must include a socket path")
+		}
+	default:
+		return errors.New("must use redis://, rediss:// or unix://")
 	}
 	return nil
 }

@@ -547,6 +547,37 @@ func TestReconcileIntervalCanBeDisabled(t *testing.T) {
 	}
 }
 
+func TestRedisCacheConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RedisURL != "" || got.RedisCacheTTL.String() != "30s" {
+		t.Fatalf("defaults = url %q ttl %v, want empty and 30s", got.RedisURL, got.RedisCacheTTL)
+	}
+
+	t.Setenv("REDIS_URL", " rediss://cache.example:6380/1 ")
+	t.Setenv("REDIS_CACHE_TTL", "2m")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RedisURL != "rediss://cache.example:6380/1" || got.RedisCacheTTL != 2*time.Minute {
+		t.Fatalf("loaded = url %q ttl %v", got.RedisURL, got.RedisCacheTTL)
+	}
+
+	t.Setenv("REDIS_URL", "http://cache.example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REDIS_URL") {
+		t.Fatalf("bad REDIS_URL error = %v", err)
+	}
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("REDIS_CACHE_TTL", "0")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "REDIS_CACHE_TTL") {
+		t.Fatalf("zero REDIS_CACHE_TTL error = %v", err)
+	}
+}
+
 // TestLoadCORSParsing checks that CORS_ORIGINS is split on commas and trimmed.
 func TestLoadCORSParsing(t *testing.T) {
 	cases := []struct {
