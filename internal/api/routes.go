@@ -1499,6 +1499,27 @@ responses:
 			Pattern: "/v1/stats",
 			Handle:  (*Server).stats,
 			Doc: `
+summary: Global protocol statistics (total assets, reporters, reports)
+operationId: getStats
+responses:
+  '200':
+    description: Global protocol statistics
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/Stats'
+  '500':
+    description: Statistics could not be read
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ErrorResponse'`,
+		},
+		{
+			Method:  "GET",
+			Pattern: "/v1/stats",
+			Handle:  (*Server).stats,
+			Doc: `
 summary: Aggregate indexer statistics
 description: >-
   Counts across the indexed set. The response is cached in memory for up
