@@ -196,6 +196,7 @@ progress logs to estimate the full range.
 | `GET /v1/assets/{sac}/coverage?from=&to=&interval=1h&min_tier=1` | Coverage time series. Each point uses the latest supply snapshot and the best report posted at or before it, selected and rounded by the same rules as `coverage()` on-chain. `from` and `to` are RFC 3339 timestamps (default: the last 24 hours); `interval` runs from `5m` to `7d`; a request returns at most 1,000 points. |
 | `GET /v1/assets/{sac}/credibility-weights?min_tier=1` | Each registered reporter behind the asset's reserve reports, with the stake the registry tracks for them and their share of the total in basis points. `stake` and `weight_bps` are `null` when the stake is not known, for example on a registry deployed before stakes existed. Informational: `coverage()` is not weighted by stake |
 | `GET /v1/assets/{sac}/tier-breakdown?min_tier=1` | Each reporter's contribution to each tier of the asset's reserve evidence: report count and latest report per tier, whether it is the tier's latest, and which report `coverage()` selects at `min_tier`. All three tiers are listed, strongest first. `diversity` is the asset's concentration metric — distinct reporters and tiers, the Herfindahl–Hirschman index of report counts (`hhi_bps`) and the top reporter's share — recomputed in the same transaction as every new report; `null` without reports |
+| `GET /v1/assets/{sac}/reporters/diversity` | The asset's reporter concentration metrics directly: distinct reporters and tiers, report count, `hhi_bps`, `top_reporter`, `top_reporter_bps`, and when the figures were computed. A listed asset with no reports returns zero counts and figures; an unknown asset returns `404` |
 | `GET /v1/disputes?status=open&sac=&reporter=&disputer=&limit=100&offset=0` | Disputes across all assets, newest first, each with its `sac`. Filters combine; `next_offset` is present while another page exists |
 | `GET /v1/reporters?tier=auditor_signed&active=true&sort=score&order=desc&limit=100&offset=0` | Every registered reporter, active or revoked unless `active` is given, with the strongest reserve-report tier they have posted, their asset and report counts, and the registry's nullable `reputation_score` and `expires_at`. Sorts by `name`, `address`, `tier`, `score`, `expiry` or `updated_at`; pages with `next_offset`. |
 | `GET /v1/reporters?include_deleted=true` | Registered reporters. De-registered reporters are soft-deleted and left out unless `include_deleted=true`, which also reports their `deleted_at` |
@@ -270,6 +271,22 @@ when no endpoint is configured and does not require `METRICS_ENABLED`.
 `/v1/assets/{sac}`, `/v1/network` and `/v1/breakdowns/{hash}` return an `ETag`;
 send it back as `If-None-Match` and the API answers `304 Not Modified` with no
 body while the representation is unchanged.
+
+### Rate limiting
+
+The HTTP API limits requests per client IP and per API key. Limits are
+configured with `RATE_LIMIT_ENABLED` (default `true`), `RATE_LIMIT_PER_IP`
+(default `120`), `RATE_LIMIT_PER_KEY` (default `600`) and `RATE_LIMIT_WINDOW`
+(default `1m`). A limit of `0` disables that bucket. Requests with `X-Api-Key`
+(or `Authorization: Bearer <key>`) use an independent per-key quota; requests
+without a key use the per-IP quota. The per-IP bucket uses the client address
+from `X-Forwarded-For` / `X-Real-IP` when present, otherwise the socket address.
+The counters live in the process, so separate indexer instances keep separate
+quotas.
+
+Every response carries `RateLimit-Limit`, `RateLimit-Remaining`,
+`RateLimit-Reset` and `X-RateLimit-*` headers. Requests over a limit get `429`
+with `Retry-After` and `{"code":"rate_limited","message":"rate limit exceeded"}`.
 ### OpenAPI spec
 
 [internal/api/openapi.yaml](internal/api/openapi.yaml) is generated, not

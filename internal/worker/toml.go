@@ -70,6 +70,11 @@ func (t *TomlSync) Run(ctx context.Context) error {
 		}
 		snap, lookupErr := t.lookup(ctx, a.Code, a.Issuer)
 		info := snap.Info
+		if lookupErr == nil {
+			if err := validateReserveLinks(&info); err != nil {
+				lookupErr = err
+			}
+		}
 		if snap.Hash != "" {
 			oldHash, changed, err := t.Store.SaveIssuerTomlSnapshotWithContent(ctx, a.Issuer, info.HomeDomain, snap.Hash, snap.Content, now)
 			if err != nil {
@@ -110,6 +115,21 @@ func (t *TomlSync) Run(ctx context.Context) error {
 			continue
 		}
 		t.checkAttestation(ctx, a, info, now)
+	}
+	return nil
+}
+
+// validateReserveLinks rejects an attestation_of_reserve link that does not
+// match the expected HTTP(S) URL schema. The invalid currency entry is dropped
+// rather than stored, and the sync records the validation error as toml_error
+// so the next pass can retry it.
+func validateReserveLinks(info *stellartoml.Info) error {
+	if info.Currency == nil || info.Currency.AttestationOfReserve == "" {
+		return nil
+	}
+	if err := stellartoml.ValidateReserveLink(info.Currency.AttestationOfReserve); err != nil {
+		info.Currency = nil
+		return fmt.Errorf("stellar.toml currency: invalid attestation_of_reserve: %w", err)
 	}
 	return nil
 }

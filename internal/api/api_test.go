@@ -2569,6 +2569,42 @@ func serverWithCORS(origins ...string) *httptest.Server {
 	return httptest.NewServer(s.Handler())
 }
 
+func TestReporterDiversity(t *testing.T) {
+	f := newFake()
+	f.diversity = map[string]*coverage.Diversity{
+		sac: {
+			Reporters: 2, Tiers: 2, Reports: 3, HHIBps: 5555,
+			TopReporter: "GA", TopReporterBps: 6666,
+			LastEventID: "0001", ComputedLedger: 42, ComputedAt: now,
+		},
+	}
+	srv := serverFor(f)
+	defer srv.Close()
+
+	body := get(t, srv, "/v1/assets/"+sac+"/reporters/diversity", 200)
+	if body["sac"] != sac || body["reporters"].(float64) != 2 || body["tiers"].(float64) != 2 ||
+		body["report_count"].(float64) != 3 || body["hhi_bps"].(float64) != 5555 ||
+		body["top_reporter"] != "GA" || body["top_reporter_bps"].(float64) != 6666 {
+		t.Fatalf("diversity = %+v", body)
+	}
+	if body["computed_at"] != now.UTC().Format(time.RFC3339) {
+		t.Errorf("computed_at = %v, want UTC timestamp", body["computed_at"])
+	}
+
+	// A listed asset with no reports has an empty reporter set.
+	empty := newFake()
+	srvEmpty := serverFor(empty)
+	defer srvEmpty.Close()
+	zero := get(t, srvEmpty, "/v1/assets/"+sac+"/reporters/diversity", 200)
+	if zero["reporters"].(float64) != 0 || zero["report_count"].(float64) != 0 ||
+		zero["hhi_bps"].(float64) != 0 || zero["top_reporter"] != "" {
+		t.Fatalf("empty diversity = %+v, want zero metrics", zero)
+	}
+
+	get(t, srv, "/v1/assets/not-a-sac/reporters/diversity", 400)
+	get(t, srv, "/v1/assets/"+unlistedSAC(t)+"/reporters/diversity", 404)
+}
+
 // corsRequest performs a request and returns its status and headers. The body
 // is drained and closed here, so callers get no handle to leak.
 func corsRequest(t *testing.T, srv *httptest.Server, method, path, origin string) (int, http.Header) {

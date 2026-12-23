@@ -85,12 +85,74 @@ func setBase(t *testing.T) {
 		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
 		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
 		"COVERAGE_GAP_LEDGERS",
+		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
+		"RATE_LIMIT_PER_IP", "RATE_LIMIT_IP", "RATE_LIMIT_REQUESTS_PER_IP",
+		"RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM", "RATE_LIMIT_IP_PER_MINUTE",
+		"RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP",
+		"RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY", "RATE_LIMIT_REQUESTS_PER_KEY",
+		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
+		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
+		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
 	} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("COVERAGE_LEDGER_ID", testContract)
 	t.Setenv("REPORTER_REGISTRY_ID", testContract)
+}
+
+func TestRateLimitConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RateLimitEnabled || got.RateLimitPerIP != 120 || got.RateLimitPerKey != 600 ||
+		got.RateLimitWindow != time.Minute {
+		t.Fatalf("rate limit defaults = enabled:%v perIP:%d perKey:%d window:%s",
+			got.RateLimitEnabled, got.RateLimitPerIP, got.RateLimitPerKey, got.RateLimitWindow)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_PER_IP", "5")
+	t.Setenv("RATE_LIMIT_PER_KEY", "0")
+	t.Setenv("RATE_LIMIT_WINDOW", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitEnabled || got.RateLimitPerIP != 5 || got.RateLimitPerKey != 0 ||
+		got.RateLimitWindow != 30*time.Second {
+		t.Fatalf("custom rate limits = %+v", got)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_IP", "7")
+	t.Setenv("RATE_LIMIT_KEY_RPM", "70")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitPerIP != 7 || got.RateLimitPerKey != 70 {
+		t.Fatalf("alias rate limits = perIP:%d perKey:%d, want 7/70", got.RateLimitPerIP, got.RateLimitPerKey)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"RATE_LIMIT_ENABLED", "maybe"},
+		{"RATE_LIMIT_PER_IP", "-1"},
+		{"RATE_LIMIT_PER_KEY", "nope"},
+		{"RATE_LIMIT_WINDOW", "0s"},
+		{"RATE_LIMIT_WINDOW", "soon"},
+	} {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(tc.name, tc.value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("Load() error = %v, want error naming %s", err, tc.name)
+			}
+		})
+	}
 }
 
 func TestCoverageGapLedgerThreshold(t *testing.T) {

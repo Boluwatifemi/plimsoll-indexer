@@ -1078,6 +1078,33 @@ responses:
 		},
 		{
 			Method:  "GET",
+			Pattern: "/v1/assets/{sac}/reporters/diversity",
+			Handle:  (*Server).reporterDiversity,
+			Doc: `
+summary: Get reporter concentration metrics for an asset
+description: >
+  Returns how concentrated the asset's reserve evidence is: the distinct
+  reporters and tiers behind its reports, the Herfindahl-Hirschman index of
+  report counts in basis points (10000 for a single reporter, 10000/n for n
+  equal reporters), the top reporter and their share, and when the figures
+  were computed. An asset with no reports returns zero counts and figures.
+operationId: getReporterDiversity
+parameters:
+  - $ref: '#/components/parameters/SAC'
+responses:
+  '200':
+    description: Reporter concentration metrics
+    content:
+      application/json:
+        schema:
+          $ref: '#/components/schemas/ReporterDiversity'
+  '400':
+    $ref: '#/components/responses/InvalidRequest'
+  '404':
+    $ref: '#/components/responses/AssetNotFound'`,
+		},
+		{
+			Method:  "GET",
 			Pattern: "/v1/assets/{sac}/credibility-weights",
 			Handle:  (*Server).credibilityWeights,
 			Doc: `

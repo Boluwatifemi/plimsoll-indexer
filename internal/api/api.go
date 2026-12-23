@@ -174,6 +174,10 @@ type Server struct {
 	// not wait on connections that never go idle.
 	Done <-chan struct{}
 
+	// RateLimit, when set, applies per-IP and per-API-key limits to every
+	// request. Nil disables rate limiting.
+	RateLimit *RateLimiter
+
 	// Gauges are the figures the workers publish, such as RPC ledger drift.
 	// Metrics is the ingest, poster and request instrumentation METRICS_ENABLED
 	// turns on. /metrics serves whichever are set and answers 404 with neither.
@@ -241,6 +245,9 @@ func (s *Server) Handler() http.Handler {
 	var h http.Handler = mux
 	if s.Metrics != nil {
 		h = s.Metrics.Middleware(h)
+	}
+	if s.RateLimit != nil {
+		h = s.RateLimit.Middleware(h)
 	}
 	return s.compress(s.cors(errorEnvelope(h)))
 }
@@ -2954,6 +2961,7 @@ const (
 	codeIssuerTomlNotFound            = "issuer_toml_not_found"
 	codeInvalidCovered                = "invalid_covered"
 	codeInvalidIncludeDeleted         = "invalid_include_deleted"
+	codeRateLimited                   = "rate_limited"
 )
 
 func parseMinBps(w http.ResponseWriter, r *http.Request) (uint32, bool) {
