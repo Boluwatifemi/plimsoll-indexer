@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-
 func TestStats(t *testing.T) {
 	s, url := openStore(t)
 	ctx := context.Background()
