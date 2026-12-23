@@ -46,6 +46,8 @@ INSERT INTO coverage_bonds (reporter, balance, total_deposited, total_forfeited,
 
 INSERT INTO disputes (event_id, sac, report_as_of, reporter, disputer, status, opened_ledger, opened_at)
     VALUES ('dispute-1', 'CSAC1', '2026-10-01T12:00:00Z', 'GREPORTER', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
+INSERT INTO watcher_subscriptions (sac, reporter, as_of, disputer, status, opened_ledger, opened_at)
+    VALUES ('CSAC1', 'GREPORTER', '2026-10-01T12:00:00Z', 'GDISPUTER', 'open', 118, '2026-10-02T03:00:00Z');
 INSERT INTO vaults (sac, vault_address, reserve_balance, threshold_bps) VALUES ('CSAC1', 'CVAULT', 7500000000, 10000);
 INSERT INTO asset_diversity (sac, reporters, tiers, reports, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at)
     VALUES ('CSAC1', 2, 2, 3, 5555, 'GREPORTER', 6667, 'report-3', 123, '2026-10-03T02:00:00Z');
