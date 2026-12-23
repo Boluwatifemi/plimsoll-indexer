@@ -23,7 +23,7 @@ import (
 func TestEnvExampleDocumentsLoadVariables(t *testing.T) {
 	configSource, err := os.ReadFile("config.go")
 	if err != nil {
-		t.Fatalf("read config.go: %v", err)
+		t.Fatalf("read go: %v", err)
 	}
 	envExample, err := os.ReadFile("../../.env.example")
 	if err != nil {
@@ -52,7 +52,7 @@ func TestEnvExampleDocumentsLoadVariables(t *testing.T) {
 	sort.Strings(missing)
 
 	if len(missing) > 0 {
-		t.Errorf("variables read by config.Load are missing from .env.example: %s", strings.Join(missing, ", "))
+		t.Errorf("variables read by Load are missing from .env.example: %s", strings.Join(missing, ", "))
 	}
 }
 
@@ -256,6 +256,23 @@ func TestNetworkPresets(t *testing.T) {
 		if got.RPCURL != c.rpc || got.HorizonURL != c.horizon || got.NetworkPassphrase != c.pass {
 			t.Errorf("NETWORK=%q: got %q %q %q", c.network, got.RPCURL, got.HorizonURL, got.NetworkPassphrase)
 		}
+	}
+}
+
+func TestMultiNetwork(t *testing.T) {
+	setBase(t)
+	// Provide RPC for mainnet since it has no default RPCURL in presets
+	t.Setenv("STELLAR_RPC_URL", "https://rpc.mainnet.example.org")
+	t.Setenv("NETWORK", "testnet,mainnet")
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(got.Networks) != 2 || got.Networks[0] != "testnet" || got.Networks[1] != "mainnet" {
+		t.Errorf("Networks = %v, want [testnet, mainnet]", got.Networks)
+	}
+	if got.Network != "testnet" {
+		t.Errorf("Network = %q, want testnet", got.Network)
 	}
 }
 

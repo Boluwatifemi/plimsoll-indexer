@@ -19,6 +19,8 @@ func runMigrateCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	dbURLFlag := fs.String("database-url", "", "PostgreSQL database URL (defaults to DATABASE_URL env)")
 	dryRun := fs.Bool("dry-run", false, "print the pending migrations and their SQL without applying them")
+	rollback := fs.Bool("rollback", false, "rollback the last applied migration")
+	steps := fs.Int("steps", 1, "number of migrations to rollback when using --rollback")
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -48,6 +50,15 @@ func runMigrateCommand(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		printPendingMigrations(stdout, pending)
+		return 0
+	}
+
+	if *rollback {
+		if err := store.RollbackMigration(ctx, dbURL, *steps); err != nil {
+			fmt.Fprintf(stderr, "migrate: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "migrate: rollback completed successfully")
 		return 0
 	}
 

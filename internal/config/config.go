@@ -55,6 +55,7 @@ var Presets = map[string]Preset{
 type Config struct {
 	// Network is the preset name the defaults below came from.
 	Network     string
+	Networks    []string
 	DatabaseURL string
 	// DatabasePassword overrides the password in DatabaseURL. ResolveSecrets
 	// fills it from the backend secret named by DatabasePasswordName.
@@ -140,7 +141,17 @@ type Config struct {
 	Environment string
 	// RetentionDays is how long snapshots, reports and breakdowns are kept.
 	// Zero keeps them forever.
-	RetentionDays int
+RetentionDays         int
+	ArchiveRetentionDays  int
+	MultiNetwork          bool
+	TestnetRPCURL         string
+	TestnetPassphrase     string
+	TestnetCoverageID     string
+	TestnetRegistryID     string
+	MainnetRPCURL         string
+	MainnetPassphrase     string
+	MainnetCoverageID     string
+	MainnetRegistryID     string
 	// LogRotationMaxMB is the maximum size in megabytes before log rotation occurs.
 	LogRotationMaxMB int
 	// LogRotationMaxBackups is the maximum number of old log files to retain.
@@ -321,8 +332,19 @@ func Validate() (Config, Report) {
 		rep.fail(rep.add(envLocalPath, "KEY=VALUE file", "", false, false), err)
 	}
 
-	network := strings.ToLower(envOr("NETWORK", "testnet"))
-	preset, knownNetwork := Presets[network]
+	rawNetwork := envOr("NETWORK", "testnet")
+	var networks []string
+	for _, n := range strings.Split(rawNetwork, ",") {
+		n = strings.TrimSpace(strings.ToLower(n))
+		if n != "" {
+			networks = append(networks, n)
+		}
+	}
+	if len(networks) == 0 {
+		networks = []string{"testnet"}
+	}
+	primaryNetwork := networks[0]
+	preset, knownNetwork := Presets[primaryNetwork]
 	if !knownNetwork {
 		preset = Presets["testnet"]
 	}
@@ -330,7 +352,8 @@ func Validate() (Config, Report) {
 	levels := LoadLogLevels()
 
 	c := Config{
-		Network:              network,
+		Network:              primaryNetwork,
+		Networks:             networks,
 		DatabaseURL:          os.Getenv("DATABASE_URL"),
 		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
 		Port:                 envOr("PORT", "8080"),
@@ -357,9 +380,13 @@ func Validate() (Config, Report) {
 		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
-	i := rep.add("NETWORK", "enum: testnet | mainnet | standalone", c.Network, false, false)
-	if !knownNetwork {
-		rep.fail(i, fmt.Errorf("NETWORK %q is not one of testnet, mainnet, standalone", c.Network))
+	var i int
+	useI := func(idx int) { i = idx }
+	useI(rep.add("NETWORK", "comma-separated enum: testnet | mainnet | standalone", rawNetwork, false, false))
+	for _, n := range c.Networks {
+		if _, ok := Presets[n]; !ok {
+			rep.fail(i, fmt.Errorf("NETWORK %q is not one of testnet, mainnet, standalone", n))
+		}
 	}
 
 	i = rep.add("DATABASE_URL", "Postgres URL", c.DatabaseURL, true, true)
@@ -537,6 +564,14 @@ func Validate() (Config, Report) {
 		c.DatabasePoolMaxConnIdleTime = idle
 	}
 
+	archiveRetentionValue := envOr("ARCHIVE_RETENTION_DAYS", "0")
+	i = rep.add("ARCHIVE_RETENTION_DAYS", "non-negative integer", archiveRetentionValue, false, false)
+	archiveRetention, err := strconv.Atoi(archiveRetentionValue)
+	if err != nil || archiveRetention < 0 {
+		rep.fail(i, fmt.Errorf("ARCHIVE_RETENTION_DAYS must be a non-negative integer, got %q", archiveRetentionValue))
+	} else {
+		c.ArchiveRetentionDays = archiveRetention
+	}
 	bools := []struct {
 		name string
 		def  bool
@@ -558,7 +593,7 @@ func Validate() (Config, Report) {
 		}
 		*f.dst = enabled
 	}
-	rep.add("ENVIRONMENT", "string", c.Environment, false, false)
+	_ = rep.add("ENVIRONMENT", "string", c.Environment, false, false)
 
 	corsValue := envOr("CORS_ORIGINS", "*")
 	i = rep.add("CORS_ORIGINS", "comma-separated origins or *", corsValue, false, false)
