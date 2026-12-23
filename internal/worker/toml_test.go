@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,13 +28,17 @@ type tomlTestStore struct {
 	contents     map[string]string
 	changed      int
 	attestations []string
+	lastBody     []byte
+	lastErr      string
 }
 
 func (s *tomlTestStore) ListAssets(context.Context) ([]coverage.Asset, error) {
 	return s.assets, nil
 }
 
-func (s *tomlTestStore) SaveToml(context.Context, string, []byte, string, time.Time) error {
+func (s *tomlTestStore) SaveToml(_ context.Context, _ string, body []byte, errText string, _ time.Time) error {
+	s.lastBody = append([]byte(nil), body...)
+	s.lastErr = errText
 	return nil
 }
 
@@ -61,6 +66,61 @@ type tomlTestNotifier struct {
 func (n *tomlTestNotifier) TOMLChanged(_ context.Context, issuer, domain, oldHash, newHash string) error {
 	n.changes = append(n.changes, [4]string{issuer, domain, oldHash, newHash})
 	return nil
+}
+
+type tomlTestFetcher struct {
+	snap stellartoml.Snapshot
+	err  error
+}
+
+func (f tomlTestFetcher) FetchRawSnapshot(context.Context, string, string, string) (stellartoml.Snapshot, error) {
+	return f.snap, f.err
+}
+
+type tomlTestAttestation struct {
+	calls int
+}
+
+func (a *tomlTestAttestation) Fetch(context.Context, string) (string, error) {
+	a.calls++
+	return strings.Repeat("a", 64), nil
+}
+
+func TestTomlSyncRejectsInvalidReserveLink(t *testing.T) {
+	info := stellartoml.Info{
+		HomeDomain: "issuer.example",
+		Currency: &stellartoml.Currency{
+			Code:                 "PUSD",
+			Issuer:               "GISSUER",
+			AttestationOfReserve: "ftp://issuer.example/reserves.pdf",
+		},
+	}
+	db := &tomlTestStore{
+		assets:   []coverage.Asset{{SAC: "CSAC", Code: "PUSD", Issuer: "GISSUER"}},
+		hashes:   make(map[string]string),
+		contents: make(map[string]string),
+	}
+	att := &tomlTestAttestation{}
+	syncer := &TomlSync{
+		Horizon:     tomlTestHorizon{},
+		Fetcher:     tomlTestFetcher{snap: stellartoml.Snapshot{Info: info, Hash: strings.Repeat("b", 64)}},
+		Store:       db,
+		Attestation: att,
+		MaxAge:      -time.Second,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := syncer.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if att.calls != 0 {
+		t.Fatalf("fetched an invalid reserve link %d times, want 0", att.calls)
+	}
+	if db.lastErr == "" || !strings.Contains(db.lastErr, "attestation_of_reserve") {
+		t.Fatalf("toml_error = %q, want an attestation_of_reserve validation error", db.lastErr)
+	}
+	if strings.Contains(string(db.lastBody), "ftp://issuer.example/reserves.pdf") {
+		t.Fatalf("stored TOML still contains the rejected reserve link: %s", db.lastBody)
+	}
 }
 
 func TestTomlSyncDetectsAndDeliversContentChange(t *testing.T) {

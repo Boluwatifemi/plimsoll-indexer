@@ -118,6 +118,47 @@ func TestParseInvalid(t *testing.T) {
 	}
 }
 
+func TestParseRejectsInvalidReserveLinks(t *testing.T) {
+	for _, link := range []string{
+		"ftp://example.money/reserves.pdf",
+		"javascript:alert(1)",
+		"https://",
+		"/reserves/2026-09.pdf",
+		"example.money/reserves.pdf",
+		" https://example.money/reserves.pdf",
+		"https://user:pass@example.money/reserves.pdf",
+	} {
+		t.Run(link, func(t *testing.T) {
+			body := fmt.Sprintf(`[[CURRENCIES]]
+code = "USDX"
+issuer = "GISSUER"
+attestation_of_reserve = %q
+`, link)
+			info, err := Parse("example.money", []byte(body), "USDX", "GISSUER")
+			if err == nil {
+				t.Fatalf("Parse accepted invalid reserve link %q", link)
+			}
+			if !strings.Contains(err.Error(), "attestation_of_reserve") {
+				t.Fatalf("error %q does not name attestation_of_reserve", err)
+			}
+			if info.Currency != nil {
+				t.Fatalf("invalid currency entry was kept: %+v", info.Currency)
+			}
+		})
+	}
+}
+
+func TestValidateReserveLinkAcceptsHTTPAndHTTPS(t *testing.T) {
+	for _, link := range []string{
+		"https://example.money/reserves/2026-09.pdf",
+		"http://example.money/reserves/latest.json",
+	} {
+		if err := ValidateReserveLink(link); err != nil {
+			t.Errorf("ValidateReserveLink(%q) = %v, want nil", link, err)
+		}
+	}
+}
+
 func TestFetchEnforcesSizeLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("#", maxTomlBytes+10)))
