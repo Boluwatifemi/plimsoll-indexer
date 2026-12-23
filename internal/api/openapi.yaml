@@ -962,6 +962,29 @@ paths:
           $ref: '#/components/responses/InvalidRequest'
         '404':
           $ref: '#/components/responses/AssetNotFound'
+  /v1/assets/{sac}/reporters/diversity:
+    get:
+      summary: Get reporter concentration metrics for an asset
+      description: >
+        Returns how concentrated the asset's reserve evidence is: the distinct
+        reporters and tiers behind its reports, the Herfindahl-Hirschman index of
+        report counts in basis points (10000 for a single reporter, 10000/n for n
+        equal reporters), the top reporter and their share, and when the figures
+        were computed. An asset with no reports returns zero counts and figures.
+      operationId: getReporterDiversity
+      parameters:
+        - $ref: '#/components/parameters/SAC'
+      responses:
+        '200':
+          description: Reporter concentration metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReporterDiversity'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '404':
+          $ref: '#/components/responses/AssetNotFound'
   /v1/assets/{sac}/credibility-weights:
     get:
       summary: Get each reporter's share of the stake behind an asset's reports
@@ -2617,6 +2640,39 @@ components:
           type: string
           format: date-time
       required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+    ReporterDiversity:
+      type: object
+      description: >
+        Reporter concentration metrics for an asset. Shares are of the asset's
+        reserve reports by count and are floored basis points. An asset with no
+        reports returns zero counts and figures.
+      properties:
+        sac:
+          type: string
+        reporters:
+          type: integer
+        tiers:
+          type: integer
+        report_count:
+          type: integer
+        hhi_bps:
+          type: integer
+          example: 5000
+        top_reporter:
+          type: string
+        top_reporter_bps:
+          type: integer
+        last_event_id:
+          type: string
+          description: The newest report the figures include.
+        computed_ledger:
+          type: integer
+        computed_at:
+          type: string
+          format: date-time
+        diversity:
+          $ref: '#/components/schemas/Diversity'
+      required: [sac, reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
     GovernanceVotes:
       type: object
       properties:
@@ -3291,7 +3347,7 @@ components:
             invalid_webhook_url, invalid_webhook_id, webhook_not_found,
             webhook_forbidden,
             webhooks_not_configured, unauthorized, internal_error,
-            db_unavailable and progress_unavailable. The router uses
+            rate_limited, db_unavailable and progress_unavailable. The router uses
             not_found, method_not_allowed and internal_error.
           example: asset_not_listed
         message:

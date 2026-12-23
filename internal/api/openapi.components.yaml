@@ -670,6 +670,39 @@ schemas:
         type: string
         format: date-time
     required: [reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
+  ReporterDiversity:
+    type: object
+    description: >
+      Reporter concentration metrics for an asset. Shares are of the asset's
+      reserve reports by count and are floored basis points. An asset with no
+      reports returns zero counts and figures.
+    properties:
+      sac:
+        type: string
+      reporters:
+        type: integer
+      tiers:
+        type: integer
+      report_count:
+        type: integer
+      hhi_bps:
+        type: integer
+        example: 5000
+      top_reporter:
+        type: string
+      top_reporter_bps:
+        type: integer
+      last_event_id:
+        type: string
+        description: The newest report the figures include.
+      computed_ledger:
+        type: integer
+      computed_at:
+        type: string
+        format: date-time
+      diversity:
+        $ref: '#/components/schemas/Diversity'
+    required: [sac, reporters, tiers, report_count, hhi_bps, top_reporter, top_reporter_bps, last_event_id, computed_ledger, computed_at]
   GovernanceVotes:
     type: object
     properties:
@@ -1344,7 +1377,7 @@ schemas:
           invalid_webhook_url, invalid_webhook_id, webhook_not_found,
           webhook_forbidden,
           webhooks_not_configured, unauthorized, internal_error,
-          db_unavailable and progress_unavailable. The router uses
+          rate_limited, db_unavailable and progress_unavailable. The router uses
           not_found, method_not_allowed and internal_error.
         example: asset_not_listed
       message:
