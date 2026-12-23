@@ -1555,34 +1555,6 @@ responses:
 		},
 		{
 			Method:  "GET",
-			Pattern: "/v1/stats",
-			Handle:  (*Server).stats,
-			Doc: `
-summary: Aggregate indexer statistics
-description: >-
-  Counts across the indexed set. The response is cached in memory for up
-  to 60 seconds, so values may lag the database by that much.
-operationId: getStats
-security:
-  - ApiKeyAuth: []
-responses:
-  '200':
-    description: Aggregate statistics
-    content:
-      application/json:
-        schema:
-          $ref: '#/components/schemas/Stats'
-  '401':
-    $ref: '#/components/responses/APIKeyUnauthorized'
-  '500':
-    description: Statistics could not be read
-    content:
-      application/json:
-        schema:
-          $ref: '#/components/schemas/ErrorResponse'`,
-		},
-		{
-			Method:  "GET",
 			Pattern: "/v1/reporters/banned",
 			Handle:  (*Server).bannedReporters,
 			Doc: `

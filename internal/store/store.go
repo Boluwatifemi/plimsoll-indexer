@@ -4,21 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
-	"sort"
-	"strconv"
-	"strings"
-	"time"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
+	"golang.org/x/crypto/bcrypt"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
-
 
 var ErrNotFound = errors.New("not found")
 
@@ -42,6 +42,9 @@ type Store struct {
 	// transaction that stored them commits, so live API streams see data that
 	// is already readable through the REST endpoints. Nil publishes nothing.
 	Publisher Publisher
+
+	cacheMu sync.RWMutex
+	cache   *coverageCache
 }
 
 // Publisher is the fan-out surface ingestion needs. It must not block: the
@@ -338,6 +341,9 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	if len(written) > 0 {
+		s.invalidateCoverageCache(ctx)
+	}
 	if s.Publisher != nil && len(written) > 0 {
 		s.Publisher.Publish(written)
 	}
@@ -548,6 +554,7 @@ func (s *Store) RefreshLatestCoverage(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return fmt.Errorf("refresh latest_coverage: %w", err)
 	}
+	s.invalidateCoverageCache(ctx)
 	return nil
 }
 
@@ -1031,7 +1038,7 @@ func (s *Store) SupplyHistoryCount(ctx context.Context, sac string) (int64, erro
 }
 
 // LatestSupply returns nil when nothing has been posted.
-func (s *Store) LatestSupply(ctx context.Context, sac string) (*coverage.Supply, error) {
+func (s *Store) latestSupplyDB(ctx context.Context, sac string) (*coverage.Supply, error) {
 	defer measureQuery("latest_supply")()
 	var sp coverage.Supply
 	var amount string
@@ -1064,7 +1071,7 @@ func (s *Store) LatestSupply(ctx context.Context, sac string) (*coverage.Supply,
 }
 
 // LatestSupplies returns the newest supply snapshot for each requested SAC.
-func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
+func (s *Store) latestSuppliesDB(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
 	out := make(map[string]*coverage.Supply)
 	if len(sacs) == 0 {
 		return out, nil
@@ -1102,7 +1109,7 @@ func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*
 }
 
 // LatestReportsBySAC returns the newest report for each tier of each requested SAC.
-func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
+func (s *Store) latestReportsBySACDB(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
 	out := make(map[string]map[uint32]coverage.Report)
 	if len(sacs) == 0 {
 		return out, nil
@@ -1332,7 +1339,7 @@ func (s *Store) SeriesReports(ctx context.Context, sac string, from, to time.Tim
 }
 
 // LatestReports returns the newest report (by as_of) for each tier.
-func (s *Store) LatestReports(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
+func (s *Store) latestReportsDB(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
 	defer measureQuery("latest_reports")()
 	list, err := s.queryReports(ctx, latestReportsSQL, sac)
 	if err != nil {
@@ -1452,7 +1459,7 @@ func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestRepo
 
 // BatchCoverage returns the latest supply and reserve reports for each SAC
 // using one query.
-func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
+func (s *Store) batchCoverageDB(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
 	out := make(map[string]CoverageData, len(sacs))
 	for _, sac := range sacs {
 		if _, ok := out[sac]; !ok {
@@ -2091,7 +2098,7 @@ func (s *Store) DequeueWebhookDelivery(ctx context.Context) (*WebhookDeliveryIte
 	var lastErr pgtype.Text
 	err = tx.QueryRow(ctx, `
 		SELECT id, url, payload, attempts, max_attempts, next_retry_at, last_error, dead
-		FROM webhook_deliveries
+		FROM webhook_delivery_queue
 		WHERE NOT dead AND next_retry_at <= now()
 		ORDER BY next_retry_at
 		LIMIT 1
@@ -2116,17 +2123,17 @@ func (s *Store) DequeueWebhookDelivery(ctx context.Context) (*WebhookDeliveryIte
 }
 
 func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM webhook_deliveries WHERE id = $1`, id)
+	_, err := s.pool.Exec(ctx, `DELETE FROM webhook_delivery_queue WHERE id = $1`, id)
 	return err
 }
 
 func (s *Store) DeadLetterWebhookDelivery(ctx context.Context, id int64, errMsg string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE webhook_deliveries SET dead = true, last_error = $2, updated_at = now() WHERE id = $1`, id, errMsg)
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET dead = true, last_error = $2, updated_at = now() WHERE id = $1`, id, errMsg)
 	return err
 }
 
 func (s *Store) RetryWebhookDelivery(ctx context.Context, id int64, nextRetry time.Time, errMsg string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE webhook_deliveries SET attempts = attempts + 1, next_retry_at = $2, last_error = $3, updated_at = now() WHERE id = $1`, id, nextRetry, errMsg)
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET attempts = attempts + 1, next_retry_at = $2, last_error = $3, updated_at = now() WHERE id = $1`, id, nextRetry, errMsg)
 	return err
 }
 
@@ -2768,6 +2775,7 @@ func (s *Store) ListFailedWebhookAttempts(ctx context.Context, webhookID int64, 
 	}
 	return out, nil
 }
+
 type ProtocolStats struct {
 	TotalAssets    int64 `json:"total_assets"`
 	TotalReporters int64 `json:"total_reporters"`

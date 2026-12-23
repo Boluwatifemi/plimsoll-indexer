@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS webhook_deliveries (
+CREATE TABLE IF NOT EXISTS webhook_delivery_queue (
     id BIGSERIAL PRIMARY KEY,
     url TEXT NOT NULL,
     payload TEXT NOT NULL,
@@ -11,5 +11,5 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending ON webhook_deliveries (next_retry_at) WHERE NOT dead;
-CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_dead ON webhook_deliveries (dead) WHERE dead;
+CREATE INDEX IF NOT EXISTS idx_webhook_delivery_queue_pending ON webhook_delivery_queue (next_retry_at) WHERE NOT dead;
+CREATE INDEX IF NOT EXISTS idx_webhook_delivery_queue_dead ON webhook_delivery_queue (dead) WHERE dead;

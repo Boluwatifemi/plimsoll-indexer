@@ -69,5 +69,6 @@ INSERT INTO coverage_webhooks (url, sac, min_bps, min_tier) VALUES ('https://rec
 INSERT INTO coverage_webhook_deliveries (webhook_id, payload) SELECT id, '{}' FROM coverage_webhooks;
 INSERT INTO materialized_view_refreshes (view_name, is_concurrent, triggered_by, started_at, duration_ms)
     VALUES ('latest_coverage', true, 'api', '2026-10-02T05:00:00Z', 42);
+INSERT INTO webhook_delivery_queue (url, payload, next_retry_at) VALUES ('https://receiver.example/a', '{}', '2026-10-02T06:00:00Z');
 
 REFRESH MATERIALIZED VIEW latest_coverage;
