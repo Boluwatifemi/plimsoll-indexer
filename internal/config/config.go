@@ -55,6 +55,7 @@ var Presets = map[string]Preset{
 type Config struct {
 	// Network is the preset name the defaults below came from.
 	Network                string
+	Networks               []string
 	DatabaseURL            string
 	DatabaseReadReplicaURL string
 	// DatabasePassword overrides the password in DatabaseURL. ResolveSecrets
@@ -65,7 +66,20 @@ type Config struct {
 	// separate replica password secret is configured.
 	DatabaseReadReplicaPassword     string
 	DatabaseReadReplicaPasswordName string
-	Port                            string
+	// DatabasePoolMaxConns is the maximum number of connections in the pool.
+	// Zero keeps the pgx default, max(4, NumCPU).
+	DatabasePoolMaxConns int32
+	// DatabasePoolMaxConnIdleTime is how long a connection may sit idle before
+	// the pool closes it. Zero keeps the pgxpool default (30m).
+	DatabasePoolMaxConnIdleTime time.Duration
+	// DatabaseAutoMigrate applies pending schema migrations when the service
+	// starts. Disable it when migrations are applied by a separate step.
+	DatabaseAutoMigrate bool
+	// APIKeyAuthEnabled protects the premium endpoints with an X-Api-Key header.
+	APIKeyAuthEnabled bool
+	Port              string
+	// GRPCPort is the port the gRPC read API listens on. "0" disables it.
+	GRPCPort string
 	// RPCURL is the primary Soroban RPC endpoint, RPCURLs[0].
 	RPCURL string
 	// RPCURLs is every Soroban RPC endpoint the indexer uses: the primary one
@@ -343,12 +357,14 @@ func Validate() (Config, Report) {
 	levels := LoadLogLevels()
 
 	c := Config{
-		Network:                         network,
+		Network:                         primaryNetwork,
+		Networks:                        networks,
 		DatabaseURL:                     os.Getenv("DATABASE_URL"),
 		DatabaseReadReplicaURL:          os.Getenv("DATABASE_READ_REPLICA_URL"),
 		DatabasePasswordName:            strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
 		DatabaseReadReplicaPasswordName: strings.TrimSpace(os.Getenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME")),
 		Port:                            envOr("PORT", "8080"),
+		GRPCPort:                        envOr("GRPC_PORT", "50051"),
 		HorizonURL:                      strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
 		HorizonCheckURL:                 strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
 		NetworkPassphrase:               envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
@@ -368,6 +384,7 @@ func Validate() (Config, Report) {
 		LogLevelIngest:                  levels.Ingest,
 		Environment:                     strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
 		KeepAwakeURL:                    keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+		RedisURL:                        strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
 	var i int
@@ -983,6 +1000,27 @@ func validatePostgresURL(raw string) error {
 	}
 	if u.Host == "" {
 		return errors.New("must include a host")
+	}
+	return nil
+}
+
+// validateRedisURL checks a Redis connection URL accepted by go-redis.
+func validateRedisURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	switch u.Scheme {
+	case "redis", "rediss":
+		if u.Host == "" {
+			return errors.New("must include a host")
+		}
+	case "unix":
+		if u.Path == "" {
+			return errors.New("unix URL must include a socket path")
+		}
+	default:
+		return errors.New("must use redis://, rediss:// or unix://")
 	}
 	return nil
 }

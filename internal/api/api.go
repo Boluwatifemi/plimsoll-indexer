@@ -237,9 +237,12 @@ func (s *Server) Handler() http.Handler {
 		if rt.ServedBy != "" {
 			continue
 		}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rt.Handle(s, w, r)
 		})
+		if rt.Premium && s.APIKeyAuthEnabled {
+			handler = APIKeyMiddleware(s.APIKeyValidator, s.Log, handler)
+		}
 		if strings.HasPrefix(rt.Pattern, "/v1/") {
 			mux.Handle(rt.Method+" "+rt.Pattern, deprecatedV1(handler))
 		} else {

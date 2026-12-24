@@ -2312,6 +2312,33 @@ func (s *Store) TryPostLock(ctx context.Context) (func(), error) {
 	return unlock, nil
 }
 
+// TryIngestStreamLock acquires a Postgres session-level advisory lock keyed by
+// name, so that only one ingest worker runs a given cursor stream at a time.
+// It returns an unlock function, whether the lock was acquired, and any error.
+// When acquired is false the caller already holds no lock and should skip this
+// tick for that stream.
+func (s *Store) TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire connection for ingest stream lock: %w", err)
+	}
+	var acquired bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, name).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, false, fmt.Errorf("pg_try_advisory_lock: %w", err)
+	}
+	if !acquired {
+		conn.Release()
+		return nil, false, nil
+	}
+	unlock := func() {
+		unlockCtx := context.Background()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, name)
+		conn.Release()
+	}
+	return unlock, true, nil
+}
+
 // ---- reconciliation -------------------------------------------------------
 
 // SaveChainSupply records a snapshot read back from contract state, and reports
